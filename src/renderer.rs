@@ -4126,6 +4126,99 @@ mod tests {
         );
     }
 
+    /// A guest may free a resource while an object over it lives on: Mesa queues the view's
+    /// `DESTROY_OBJECT` in a command buffer it has not flushed yet and drops its last reference
+    /// to the texture at once, so `RESOURCE_UNREF` reaches the host first. A snapshot taken in
+    /// between holds the object and not the resource, and the VMM, rightly, does not re-create
+    /// what the guest freed. The export leaves that object's create out, so the rebuild drops
+    /// nothing, and the guest's `DESTROY_OBJECT` when it does arrive is a no-op.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_object_over_a_freed_resource_is_not_exported() {
+        use crate::vrend::encode::encode;
+        use crate::vrend::pipe::{Swizzle, TextureTarget};
+        use crate::vrend::proto::{Command, Object, ObjectHandle, ObjectType, SamplerView};
+
+        let _display = crate::vrend::one_display_at_a_time();
+        let compositor = ContextId::new(1).unwrap();
+        let window = ResourceHandle::new(1).unwrap();
+        let view = ObjectHandle::new(5).unwrap();
+        let shape = SurfaceShape {
+            width: 64,
+            height: 8,
+            format: crate::surface::PixelFormat::Bgra,
+            bytes_per_row: 256,
+        };
+        let fresh = |with_surface: bool| {
+            let mut r =
+                Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
+                    .expect("vrend comes up");
+            r.context_create(compositor, CapsetId::Virgl, "compositor".into()).expect("a context");
+            if with_surface {
+                r.resource_create_surface(window, shape).expect("a surface");
+                r.ctx_attach_resource(compositor, window);
+            }
+            r
+        };
+        let submit = |r: &mut Renderer, commands: &[Command]| {
+            let mut wire = Vec::new();
+            for c in commands {
+                encode(c, &mut wire);
+            }
+            let bytes: Vec<u8> = wire.iter().flat_map(|d| d.to_le_bytes()).collect();
+            r.submit_cmd(compositor, &bytes)
+        };
+        let mut live = fresh(true);
+        let made = submit(
+            &mut live,
+            &[
+                Command::PipeResourceSetType {
+                    resource: window,
+                    format: crate::vrend::proto::Format::from_wire(1).expect("B8G8R8A8_UNORM"),
+                    bind: crate::vrend::resource::Bind::SAMPLER_VIEW.0,
+                    width: 64,
+                    height: 8,
+                    usage: 0,
+                    modifier: 0,
+                    planes: vec![crate::vrend::proto::Plane { stride: 256, offset: 0 }],
+                },
+                Command::CreateObject {
+                    handle: view,
+                    object: Object::SamplerView(SamplerView {
+                        resource: window,
+                        format: crate::vrend::proto::Format::from_wire(1).expect("B8G8R8A8_UNORM"),
+                        target: TextureTarget::Texture2d,
+                        first_element_or_layers: 0,
+                        last_element_or_levels: 0,
+                        swizzle: [Swizzle::X, Swizzle::Y, Swizzle::Z, Swizzle::W],
+                    }),
+                },
+            ],
+        );
+        assert!(matches!(made, Ok(Submitted::Done)));
+        live.resource_unref(window);
+        let journal = live.journal_export(compositor).expect("a classic context journals");
+        drop(live);
+
+        let mut restored = fresh(false);
+        restored.replay_begin(compositor).expect("rebuilding");
+        restored.journal_restore(compositor, &journal).expect("the journal reads");
+        restored.replay_upto(compositor, u64::MAX).expect("nothing poisons");
+        assert_eq!(
+            restored.replay_end(compositor).expect("the context is here"),
+            0,
+            "the view over a resource the guest freed is not part of the world to rebuild"
+        );
+        let destroyed = submit(
+            &mut restored,
+            &[Command::DestroyObject { kind: ObjectType::SamplerView, handle: view }],
+        );
+        assert!(
+            matches!(destroyed, Ok(Submitted::Done)),
+            "the guest's late destroy of the view is harmless: {destroyed:?}"
+        );
+    }
+
     /// A classic context's journal types only the resources attached to it. Another context
     /// that never held the embedder's surface is rebuilt whole before the VMM has given the
     /// surface back to its holder -- the order a restore runs in when the holder's journal is fed

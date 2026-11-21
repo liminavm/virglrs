@@ -883,9 +883,25 @@ impl Objects {
         }
     }
 
-    /// Every live object's create, for the export to order against everything else.
+    /// Every live object's create, for the census.
     pub fn retained(&self) -> impl Iterator<Item = &Retained> {
         self.live.values().map(|(at, _)| at)
+    }
+
+    /// The creates a rebuild needs, for the export to order against everything else: every
+    /// live object's but those over a resource the guest has freed.
+    ///
+    /// The guest may free a resource while an object over it lives on. Mesa queues a view's
+    /// `DESTROY_OBJECT` in a command buffer it has not flushed and drops its last reference to
+    /// the texture at once, so `RESOURCE_UNREF` arrives first. Such an object is already
+    /// unusable (binding it faults), the VMM does not re-create the resource, and the guest's
+    /// destroy, when it comes, is a no-op on a handle that is not there. `held` is the resource
+    /// table's answer, the one owner of whether a resource is alive.
+    pub fn rebuilt(
+        &self,
+        held: impl Fn(ResourceHandle) -> bool,
+    ) -> impl Iterator<Item = &Retained> {
+        self.live.values().filter(move |(_, o)| o.resource().is_none_or(&held)).map(|(at, _)| at)
     }
 
     /// The objects, to release at teardown. Consumes the retained creates with them.
@@ -895,6 +911,22 @@ impl Objects {
 }
 
 impl Object {
+    /// The resource the object is over, for the kinds that are over one.
+    fn resource(&self) -> Option<ResourceHandle> {
+        match self {
+            Object::SamplerView(v) => Some(v.resource),
+            Object::Surface(s) => Some(s.resource),
+            Object::Query(q) => Some(q.resource),
+            Object::StreamoutTarget(t) => Some(t.resource),
+            Object::Blend(_)
+            | Object::Rasterizer(_)
+            | Object::Dsa(_)
+            | Object::Shader(_)
+            | Object::VertexElements(_)
+            | Object::SamplerState(_) => None,
+        }
+    }
+
     fn kind(&self) -> ObjectType {
         match self {
             Object::Blend(_) => ObjectType::Blend,
@@ -2033,13 +2065,17 @@ impl Context {
     /// `typed` supplies the `PIPE_RESOURCE_SET_TYPE` of each live blob, which lives on the
     /// resource table rather than here: one table serves every context, so a context cannot walk
     /// it alone.
-    pub fn journal<'a>(&'a self, typed: impl Iterator<Item = &'a Vec<u32>>) -> Vec<Entry<'a>> {
-        let subs = self.subs.iter().flat_map(|(id, sub)| {
+    pub fn journal<'a>(
+        &'a self,
+        held: impl Fn(ResourceHandle) -> bool + Copy + 'a,
+        typed: impl Iterator<Item = &'a Vec<u32>>,
+    ) -> Vec<Entry<'a>> {
+        let subs = self.subs.iter().flat_map(move |(id, sub)| {
             // Sub-context 0 is never created: a fresh context already has it, and asking for it
             // again would be asking the rebuild to do what it has already done.
             let create = (sub.created_at != Seq::default())
                 .then_some(Entry { seq: sub.created_at, step: Step::CreateSub(id.0) });
-            let objects = sub.objects.retained().map(move |at| Entry {
+            let objects = sub.objects.rebuilt(held).map(move |at| Entry {
                 seq: at.seq,
                 step: Step::Feed { sub: id.0, chunks: Cow::Borrowed(&at.chunks) },
             });

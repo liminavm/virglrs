@@ -675,7 +675,10 @@ impl Vrend {
         // method could not hold both.
         let Vrend { contexts, resources, .. } = self;
         let ctx = contexts.get(&id)?;
-        Some(crate::vrend::journal::serialize(&ctx.journal(resources.preamble(id, guest))))
+        let alive: std::collections::HashSet<ResourceHandle> =
+            resources.sync().keys().copied().collect();
+        let held = |h: ResourceHandle| alive.contains(&h);
+        Some(crate::vrend::journal::serialize(&ctx.journal(held, resources.preamble(id, guest))))
     }
 
     /// Each live context's journal: how many bytes it exports, and how many entries those bytes
