@@ -301,7 +301,7 @@ impl Journal {
     pub fn created(
         &mut self,
         cmd_type: u32,
-        wire: &[u8],
+        wire: impl Into<Vec<u8>>,
         keys: Vec<ObjectKey>,
         refs: Vec<ObjectKey>,
     ) {
@@ -322,7 +322,7 @@ impl Journal {
     pub fn recorded(
         &mut self,
         cmd_type: u32,
-        wire: &[u8],
+        wire: impl Into<Vec<u8>>,
         buffer: ObjectKey,
         how: Recording,
         refs: Vec<ObjectKey>,
@@ -339,7 +339,7 @@ impl Journal {
             *tape = Tape::new(seq);
         }
         tape.executed.extend(executed);
-        tape.commands.push(Recorded { seq, cmd_type, wire: wire.to_vec(), refs });
+        tape.commands.push(Recorded { seq, cmd_type, wire: wire.into(), refs });
     }
 
     /// Discard every recording made from a command pool, which is what `vkResetCommandPool` does.
@@ -358,7 +358,7 @@ impl Journal {
     pub fn mutated(
         &mut self,
         cmd_type: u32,
-        wire: &[u8],
+        wire: impl Into<Vec<u8>>,
         keys: Vec<ObjectKey>,
         refs: Vec<ObjectKey>,
     ) {
@@ -370,14 +370,14 @@ impl Journal {
     pub fn updated(
         &mut self,
         cmd_type: u32,
-        wire: &[u8],
+        wire: impl Into<Vec<u8>>,
         sets: Vec<ObjectKey>,
         refs: Vec<ObjectKey>,
         update: &Update,
     ) {
         let seq = self.seq.advance();
         let about = About::Mutated(sets);
-        let entry = Entry { seq, cmd_type, ring_key: None, wire: wire.to_vec(), about, refs };
+        let entry = Entry { seq, cmd_type, ring_key: None, wire: wire.into(), about, refs };
         self.updates.add(entry, update);
     }
 
@@ -385,7 +385,7 @@ impl Journal {
     pub fn undid(
         &mut self,
         cmd_type: u32,
-        wire: &[u8],
+        wire: impl Into<Vec<u8>>,
         freed: Vec<ObjectKey>,
         refs: Vec<ObjectKey>,
     ) {
@@ -393,12 +393,12 @@ impl Journal {
     }
 
     /// Retain a ring-scoped command, replayed on that ring's own decoder.
-    pub fn ring(&mut self, cmd_type: u32, wire: &[u8], ring: RingId) {
+    pub fn ring(&mut self, cmd_type: u32, wire: impl Into<Vec<u8>>, ring: RingId) {
         self.push(cmd_type, Some(ring), wire, About::Ring(ring), Vec::new());
     }
 
     /// Retain the command that made a ring: owned by it, and replayed before it exists.
-    pub fn ring_created(&mut self, cmd_type: u32, wire: &[u8], ring: RingId) {
+    pub fn ring_created(&mut self, cmd_type: u32, wire: impl Into<Vec<u8>>, ring: RingId) {
         self.push(cmd_type, None, wire, About::Ring(ring), Vec::new());
     }
 
@@ -412,14 +412,20 @@ impl Journal {
     /// into that refusal and abandons the rest of the journal. Keying the slot by `owner` is what
     /// keeps two rings' state apart, and what lets [`Self::ring_gone`] take it away with its ring.
     /// Same split, same reason, as [`About::Ring`] against [`Entry::ring_key`].
-    pub fn ring_latest(&mut self, cmd_type: u32, wire: &[u8], owner: Owner, route: Option<RingId>) {
+    pub fn ring_latest(
+        &mut self,
+        cmd_type: u32,
+        wire: impl Into<Vec<u8>>,
+        owner: Owner,
+        route: Option<RingId>,
+    ) {
         let seq = self.seq.advance();
         let about = match owner {
             Owner::Context => About::Context,
             Owner::Ring(ring) => About::Ring(ring),
         };
         let entry =
-            Entry { seq, cmd_type, ring_key: route, wire: wire.to_vec(), about, refs: Vec::new() };
+            Entry { seq, cmd_type, ring_key: route, wire: wire.into(), about, refs: Vec::new() };
         self.ring_state.insert(RingSlot { owner, cmd_type }, entry);
     }
 
@@ -434,12 +440,12 @@ impl Journal {
         &mut self,
         cmd_type: u32,
         ring_key: Option<RingId>,
-        wire: &[u8],
+        wire: impl Into<Vec<u8>>,
         about: About,
         refs: Vec<ObjectKey>,
     ) {
         let seq = self.seq.advance();
-        self.entries.push(Entry { seq, cmd_type, ring_key, wire: wire.to_vec(), about, refs });
+        self.entries.push(Entry { seq, cmd_type, ring_key, wire: wire.into(), about, refs });
     }
 }
 
@@ -803,8 +809,8 @@ mod tests {
     fn an_entry_goes_when_what_it_describes_does() {
         let k = keys(2);
         let mut j = Journal::new();
-        j.created(1, &[1, 2, 3, 4], vec![k[0]], Vec::new());
-        j.created(2, &[5, 6, 7, 8], vec![k[1]], Vec::new());
+        j.created(1, [1, 2, 3, 4], vec![k[0]], Vec::new());
+        j.created(2, [5, 6, 7, 8], vec![k[1]], Vec::new());
         assert_eq!(j.retained(&Some_(vec![k[0], k[1]])).len(), 2);
         assert_eq!(j.retained(&Some_(vec![k[1]])).len(), 1);
         assert_eq!(j.retained(&Some_(vec![])).len(), 0);
@@ -815,8 +821,8 @@ mod tests {
         let k = keys(2);
         let mut j = Journal::new();
         // A shader module, then a pipeline naming it. The guest destroys the module.
-        j.created(1, &[1; 4], vec![k[0]], Vec::new());
-        j.created(2, &[2; 4], vec![k[1]], vec![k[0]]);
+        j.created(1, [1; 4], vec![k[0]], Vec::new());
+        j.created(2, [2; 4], vec![k[1]], vec![k[0]]);
         let out = j.retained(&Some_(vec![k[1]]));
         assert_eq!(out.len(), 2, "the module's create has to replay for the pipeline's to");
         assert_eq!(out[0].seq, Seq(1), "and it has to replay first");
@@ -838,13 +844,13 @@ mod tests {
     fn beginning_a_buffer_does_not_touch_the_vector() {
         let k = keys(3);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![k[0]], Vec::new());
+        j.created(1, [1; 4], vec![k[0]], Vec::new());
         for b in [k[1], k[2]] {
-            j.recorded(10, &[1; 4], b, Recording::Resets, Vec::new());
-            j.recorded(11, &[2; 4], b, Recording::Adds, Vec::new());
+            j.recorded(10, [1; 4], b, Recording::Resets, Vec::new());
+            j.recorded(11, [2; 4], b, Recording::Adds, Vec::new());
         }
         let before = j.entries.len();
-        j.recorded(10, &[7; 4], k[1], Recording::Resets, Vec::new());
+        j.recorded(10, [7; 4], k[1], Recording::Resets, Vec::new());
         assert_eq!(j.entries.len(), before, "a begin that grew or shrank the vector walked it");
         assert_eq!(before, 1, "and the vector holds only the create; recordings are not in it");
         assert_eq!(j.recordings.len(), 2, "one recording per buffer, held under it");
@@ -863,10 +869,10 @@ mod tests {
         let k = keys(3);
         let mut j = Journal::new();
         for b in [k[0], k[1], k[2]] {
-            j.recorded(10, &[1; 4], b, Recording::Resets, Vec::new());
-            j.recorded(11, &[2; 4], b, Recording::Adds, Vec::new());
+            j.recorded(10, [1; 4], b, Recording::Resets, Vec::new());
+            j.recorded(11, [2; 4], b, Recording::Adds, Vec::new());
         }
-        j.recorded(10, &[9; 4], k[1], Recording::Resets, Vec::new());
+        j.recorded(10, [9; 4], k[1], Recording::Resets, Vec::new());
         let out = j.retained(&Some_(vec![k[0], k[1], k[2]]));
         assert_eq!(out.len(), 5, "k[1] is back to one entry; the other two keep both");
         let wires: Vec<&[u8]> = out.iter().map(|e| e.wire).collect();
@@ -882,9 +888,9 @@ mod tests {
     fn beginning_a_buffer_discards_what_it_had_recorded() {
         let k = keys(1);
         let mut j = Journal::new();
-        j.recorded(10, &[1; 4], k[0], Recording::Resets, Vec::new());
-        j.recorded(11, &[2; 4], k[0], Recording::Adds, Vec::new());
-        j.recorded(10, &[3; 4], k[0], Recording::Resets, Vec::new());
+        j.recorded(10, [1; 4], k[0], Recording::Resets, Vec::new());
+        j.recorded(11, [2; 4], k[0], Recording::Adds, Vec::new());
+        j.recorded(10, [3; 4], k[0], Recording::Resets, Vec::new());
         let out = j.retained(&Some_(vec![k[0]]));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].wire, vec![3; 4]);
@@ -897,10 +903,10 @@ mod tests {
         let k = keys(2);
         let (secondary, primary) = (k[0], k[1]);
         let mut j = Journal::new();
-        j.recorded(1, &[1; 4], secondary, Recording::Resets, Vec::new());
-        j.recorded(2, &[2; 4], secondary, Recording::Adds, Vec::new());
-        j.recorded(3, &[3; 4], primary, Recording::Resets, Vec::new());
-        j.recorded(4, &[4; 4], primary, Recording::Executes, vec![secondary]);
+        j.recorded(1, [1; 4], secondary, Recording::Resets, Vec::new());
+        j.recorded(2, [2; 4], secondary, Recording::Adds, Vec::new());
+        j.recorded(3, [3; 4], primary, Recording::Resets, Vec::new());
+        j.recorded(4, [4; 4], primary, Recording::Executes, vec![secondary]);
         let out = j.retained(&Some_(vec![secondary, primary]));
         let wires: Vec<&[u8]> = out.iter().map(|e| e.wire).collect();
         assert_eq!(wires, [&[1; 4][..], &[2; 4], &[3; 4], &[4; 4]], "both, in the guest's order");
@@ -918,18 +924,18 @@ mod tests {
         let k = keys(2);
         let (secondary, primary) = (k[0], k[1]);
         let mut j = Journal::new();
-        j.recorded(1, &[1; 4], secondary, Recording::Resets, Vec::new());
-        j.recorded(3, &[3; 4], primary, Recording::Resets, Vec::new());
-        j.recorded(4, &[4; 4], primary, Recording::Executes, vec![secondary]);
-        j.recorded(1, &[5; 4], secondary, Recording::Resets, Vec::new());
-        j.recorded(2, &[6; 4], secondary, Recording::Adds, Vec::new());
+        j.recorded(1, [1; 4], secondary, Recording::Resets, Vec::new());
+        j.recorded(3, [3; 4], primary, Recording::Resets, Vec::new());
+        j.recorded(4, [4; 4], primary, Recording::Executes, vec![secondary]);
+        j.recorded(1, [5; 4], secondary, Recording::Resets, Vec::new());
+        j.recorded(2, [6; 4], secondary, Recording::Adds, Vec::new());
         let out = j.retained(&Some_(vec![secondary, primary]));
         let wires: Vec<&[u8]> = out.iter().map(|e| e.wire).collect();
         assert_eq!(wires, [&[5; 4][..], &[6; 4]], "the secondary's new recording, and no primary");
 
         // Beginning the primary again is a new recording, judged on its own.
-        j.recorded(3, &[7; 4], primary, Recording::Resets, Vec::new());
-        j.recorded(4, &[8; 4], primary, Recording::Executes, vec![secondary]);
+        j.recorded(3, [7; 4], primary, Recording::Resets, Vec::new());
+        j.recorded(4, [8; 4], primary, Recording::Executes, vec![secondary]);
         let out = j.retained(&Some_(vec![secondary, primary]));
         assert_eq!(out.len(), 4, "the re-recorded primary executes what the secondary holds now");
     }
@@ -945,9 +951,9 @@ mod tests {
         let (secondary, primary, empty) = (k[0], k[1], k[2]);
         let record = || {
             let mut j = Journal::new();
-            j.recorded(1, &[1; 4], secondary, Recording::Resets, Vec::new());
-            j.recorded(3, &[3; 4], primary, Recording::Resets, Vec::new());
-            j.recorded(4, &[4; 4], primary, Recording::Executes, vec![secondary]);
+            j.recorded(1, [1; 4], secondary, Recording::Resets, Vec::new());
+            j.recorded(3, [3; 4], primary, Recording::Resets, Vec::new());
+            j.recorded(4, [4; 4], primary, Recording::Executes, vec![secondary]);
             j
         };
         let all = Some_(vec![secondary, primary, empty]);
@@ -961,8 +967,8 @@ mod tests {
         assert!(out.is_empty(), "a freed secondary invalidates the primary: {out:?}");
 
         let mut j = Journal::new();
-        j.recorded(3, &[3; 4], primary, Recording::Resets, Vec::new());
-        j.recorded(4, &[4; 4], primary, Recording::Executes, vec![empty]);
+        j.recorded(3, [3; 4], primary, Recording::Resets, Vec::new());
+        j.recorded(4, [4; 4], primary, Recording::Executes, vec![empty]);
         assert!(j.retained(&all).is_empty(), "a secondary with no recording executes nothing");
     }
 
@@ -972,15 +978,15 @@ mod tests {
         let k = keys(3);
         let (inner, middle, outer) = (k[0], k[1], k[2]);
         let mut j = Journal::new();
-        j.recorded(1, &[1; 4], inner, Recording::Resets, Vec::new());
-        j.recorded(1, &[2; 4], middle, Recording::Resets, Vec::new());
-        j.recorded(4, &[3; 4], middle, Recording::Executes, vec![inner]);
-        j.recorded(1, &[4; 4], outer, Recording::Resets, Vec::new());
-        j.recorded(4, &[5; 4], outer, Recording::Executes, vec![middle]);
+        j.recorded(1, [1; 4], inner, Recording::Resets, Vec::new());
+        j.recorded(1, [2; 4], middle, Recording::Resets, Vec::new());
+        j.recorded(4, [3; 4], middle, Recording::Executes, vec![inner]);
+        j.recorded(1, [4; 4], outer, Recording::Resets, Vec::new());
+        j.recorded(4, [5; 4], outer, Recording::Executes, vec![middle]);
         let live = Some_(vec![inner, middle, outer]);
         assert_eq!(j.retained(&live).len(), 5, "the whole chain replays while it holds");
 
-        j.recorded(1, &[6; 4], inner, Recording::Resets, Vec::new());
+        j.recorded(1, [6; 4], inner, Recording::Resets, Vec::new());
         let out = j.retained(&live);
         let wires: Vec<&[u8]> = out.iter().map(|e| e.wire).collect();
         assert_eq!(
@@ -1002,17 +1008,17 @@ mod tests {
         let live = Some_(vec![secondary, primary]);
         let world = || {
             let mut j = Journal::new();
-            j.recorded(1, &[1; 4], secondary, Recording::Resets, Vec::new());
-            j.recorded(3, &[3; 4], primary, Recording::Resets, Vec::new());
-            j.recorded(4, &[4; 4], primary, Recording::Executes, vec![secondary]);
-            j.recorded(1, &[5; 4], secondary, Recording::Resets, Vec::new());
+            j.recorded(1, [1; 4], secondary, Recording::Resets, Vec::new());
+            j.recorded(3, [3; 4], primary, Recording::Resets, Vec::new());
+            j.recorded(4, [4; 4], primary, Recording::Executes, vec![secondary]);
+            j.recorded(1, [5; 4], secondary, Recording::Resets, Vec::new());
             j
         };
         let mut compacted = world();
         let mut twin = world();
         compacted.compact(&live);
         for j in [&mut compacted, &mut twin] {
-            j.recorded(9, &[9; 4], primary, Recording::Adds, Vec::new());
+            j.recorded(9, [9; 4], primary, Recording::Adds, Vec::new());
         }
         assert_eq!(compacted.export(&live), twin.export(&live));
         let out = twin.retained(&live);
@@ -1027,9 +1033,9 @@ mod tests {
         let k = keys(2);
         let (pipeline, buffer) = (k[0], k[1]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![pipeline], Vec::new());
-        j.recorded(2, &[2; 4], buffer, Recording::Resets, Vec::new());
-        j.recorded(3, &[3; 4], buffer, Recording::Adds, vec![pipeline]);
+        j.created(1, [1; 4], vec![pipeline], Vec::new());
+        j.recorded(2, [2; 4], buffer, Recording::Resets, Vec::new());
+        j.recorded(3, [3; 4], buffer, Recording::Adds, vec![pipeline]);
         let out = j.retained(&Some_(vec![buffer]));
         assert_eq!(out.len(), 3, "the pipeline's create has to replay for the bind to");
         assert_eq!(out[0].seq, Seq(1));
@@ -1046,11 +1052,11 @@ mod tests {
         let k = keys(3);
         let (memory, a, b) = (k[0], k[1], k[2]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![memory], Vec::new());
-        j.created(2, &[2; 4], vec![a], Vec::new());
-        j.created(3, &[3; 4], vec![b], Vec::new());
+        j.created(1, [1; 4], vec![memory], Vec::new());
+        j.created(2, [2; 4], vec![a], Vec::new());
+        j.created(3, [3; 4], vec![b], Vec::new());
         // One command binding both, as `vkBindBufferMemory2` does.
-        j.mutated(4, &[4; 4], vec![a, b], vec![memory]);
+        j.mutated(4, [4; 4], vec![a, b], vec![memory]);
 
         let out = j.retained(&Some_(vec![memory, b]));
         assert!(
@@ -1082,17 +1088,17 @@ mod tests {
         let k = keys(3);
         let (set, was, is) = (k[0], k[1], k[2]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![set], Vec::new());
-        j.created(2, &[2; 4], vec![was], Vec::new());
-        j.created(3, &[3; 4], vec![is], Vec::new());
+        j.created(1, [1; 4], vec![set], Vec::new());
+        j.created(2, [2; 4], vec![was], Vec::new());
+        j.created(3, [3; 4], vec![is], Vec::new());
         for frame in 0..20_000u32 {
             for slot in 0..2 {
                 let update = Update { writes: vec![run(set, slot, 1)], copies: Vec::new() };
-                j.updated(4, &frame.to_le_bytes(), vec![set], vec![was], &update);
+                j.updated(4, frame.to_le_bytes(), vec![set], vec![was], &update);
             }
         }
         let update = Update { writes: vec![run(set, 0, 2)], copies: Vec::new() };
-        j.updated(4, &[4; 4], vec![set], vec![is], &update);
+        j.updated(4, [4; 4], vec![set], vec![is], &update);
         assert_eq!(j.len(), 4, "with no compaction asked for");
         assert_eq!(wires(&j, &[set, is]), [&[1u8; 4][..], &[3; 4], &[4; 4]]);
     }
@@ -1102,15 +1108,15 @@ mod tests {
     fn an_update_partly_written_over_is_kept_for_the_rest() {
         let k = keys(1);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![k[0]], Vec::new());
+        j.created(1, [1; 4], vec![k[0]], Vec::new());
         for (wire, first, len) in [(2u8, 0, 8), (3, 2, 3), (4, 0, 2), (5, 6, 2)] {
             let update = Update { writes: vec![run(k[0], first, len)], copies: Vec::new() };
-            j.updated(9, &[wire; 4], vec![k[0]], Vec::new(), &update);
+            j.updated(9, [wire; 4], vec![k[0]], Vec::new(), &update);
         }
         let last = |j: &Journal| wires(j, &[k[0]]).iter().map(|w| w[0]).collect::<Vec<_>>();
         assert_eq!(last(&j), [1, 2, 3, 4, 5], "descriptor 5 is still the first update's");
         let update = Update { writes: vec![run(k[0], 5, 1)], copies: Vec::new() };
-        j.updated(9, &[6; 4], vec![k[0]], Vec::new(), &update);
+        j.updated(9, [6; 4], vec![k[0]], Vec::new(), &update);
         assert_eq!(last(&j), [1, 3, 4, 5, 6], "and now nothing is");
     }
 
@@ -1121,16 +1127,16 @@ mod tests {
         let k = keys(2);
         let (staging, set) = (k[0], k[1]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![staging], Vec::new());
-        j.created(1, &[2; 4], vec![set], Vec::new());
+        j.created(1, [1; 4], vec![staging], Vec::new());
+        j.created(1, [2; 4], vec![set], Vec::new());
         let write = |set| Update { writes: vec![run(set, 0, 1)], copies: Vec::new() };
         let copy = Update {
             writes: Vec::new(),
             copies: vec![(vec![run(staging, 0, 1)], vec![run(set, 3, 1)])],
         };
-        j.updated(9, &[3; 4], vec![staging], Vec::new(), &write(staging));
-        j.updated(9, &[4; 4], vec![staging, set], Vec::new(), &copy);
-        j.updated(9, &[5; 4], vec![staging], Vec::new(), &write(staging));
+        j.updated(9, [3; 4], vec![staging], Vec::new(), &write(staging));
+        j.updated(9, [4; 4], vec![staging, set], Vec::new(), &copy);
+        j.updated(9, [5; 4], vec![staging], Vec::new(), &write(staging));
         let last = |j: &Journal, live: &[ObjectKey]| {
             wires(j, live).iter().map(|w| w[0]).collect::<Vec<_>>()
         };
@@ -1139,7 +1145,7 @@ mod tests {
         j.compact(&Some_(vec![set]));
         assert_eq!(last(&j, &[set]), [1, 2, 3, 4], "and a compaction agrees with the export");
         let update = Update { writes: vec![run(set, 3, 1)], copies: Vec::new() };
-        j.updated(9, &[6; 4], vec![set], Vec::new(), &update);
+        j.updated(9, [6; 4], vec![set], Vec::new(), &update);
         assert_eq!(last(&j, &[set]), [2, 6], "written over, it needs neither");
     }
 
@@ -1150,9 +1156,9 @@ mod tests {
         let k = keys(2);
         let mut j = Journal::new();
         for set in &k {
-            j.created(1, &[1; 4], vec![*set], Vec::new());
+            j.created(1, [1; 4], vec![*set], Vec::new());
             let update = Update { writes: vec![run(*set, 0, 4)], copies: Vec::new() };
-            j.updated(9, &[2; 4], vec![*set], Vec::new(), &update);
+            j.updated(9, [2; 4], vec![*set], Vec::new(), &update);
         }
         assert_eq!(j.len(), 4);
         j.compact(&Some_(vec![k[0]]));
@@ -1166,12 +1172,12 @@ mod tests {
         let k = keys(3);
         let (memory, staging, buffer) = (k[0], k[1], k[2]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![memory], Vec::new());
-        j.created(2, &[2; 4], vec![staging], Vec::new());
-        j.mutated(3, &[3; 4], vec![staging], vec![memory]);
-        j.recorded(4, &[4; 4], buffer, Recording::Resets, Vec::new());
-        j.recorded(5, &[5; 4], buffer, Recording::Adds, vec![staging]);
-        j.undid(6, &[6; 4], vec![memory], Vec::new());
+        j.created(1, [1; 4], vec![memory], Vec::new());
+        j.created(2, [2; 4], vec![staging], Vec::new());
+        j.mutated(3, [3; 4], vec![staging], vec![memory]);
+        j.recorded(4, [4; 4], buffer, Recording::Resets, Vec::new());
+        j.recorded(5, [5; 4], buffer, Recording::Adds, vec![staging]);
+        j.undid(6, [6; 4], vec![memory], Vec::new());
         let all: [&[u8]; 6] = [&[1; 4], &[2; 4], &[3; 4], &[4; 4], &[5; 4], &[6; 4]];
         assert_eq!(wires(&j, &[buffer]), all);
         j.compact(&Some_(vec![buffer]));
@@ -1186,9 +1192,9 @@ mod tests {
         let k = keys(2);
         let (memory, buffer) = (k[0], k[1]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![memory], Vec::new());
-        j.created(2, &[2; 4], vec![buffer], Vec::new());
-        j.mutated(3, &[3; 4], vec![buffer], vec![memory]);
+        j.created(1, [1; 4], vec![memory], Vec::new());
+        j.created(2, [2; 4], vec![buffer], Vec::new());
+        j.mutated(3, [3; 4], vec![buffer], vec![memory]);
 
         let out = j.retained(&Some_(vec![buffer]));
         assert_eq!(out.len(), 3, "the allocate has to replay for the bind to");
@@ -1207,12 +1213,12 @@ mod tests {
         let k = keys(4);
         let (pool, other_pool, mine, theirs) = (k[0], k[1], k[2], k[3]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![pool], Vec::new());
-        j.created(2, &[2; 4], vec![other_pool], Vec::new());
-        j.created(3, &[3; 4], vec![mine], vec![pool]);
-        j.created(4, &[4; 4], vec![theirs], vec![other_pool]);
-        j.recorded(5, &[5; 4], mine, Recording::Resets, Vec::new());
-        j.recorded(6, &[6; 4], theirs, Recording::Resets, Vec::new());
+        j.created(1, [1; 4], vec![pool], Vec::new());
+        j.created(2, [2; 4], vec![other_pool], Vec::new());
+        j.created(3, [3; 4], vec![mine], vec![pool]);
+        j.created(4, [4; 4], vec![theirs], vec![other_pool]);
+        j.recorded(5, [5; 4], mine, Recording::Resets, Vec::new());
+        j.recorded(6, [6; 4], theirs, Recording::Resets, Vec::new());
 
         j.pool_reset(&[mine]);
 
@@ -1235,9 +1241,9 @@ mod tests {
         let k = keys(5);
         let (pool, sets) = (k[0], &k[1..5]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![pool], Vec::new());
-        j.created(2, &[2; 4], sets.to_vec(), vec![pool]);
-        j.undid(3, &[3; 4], vec![sets[0], sets[1]], vec![pool]);
+        j.created(1, [1; 4], vec![pool], Vec::new());
+        j.created(2, [2; 4], sets.to_vec(), vec![pool]);
+        j.undid(3, [3; 4], vec![sets[0], sets[1]], vec![pool]);
 
         // Two of the four survive, so the allocate is kept -- and so must the free be.
         let out = j.retained(&Some_(vec![pool, sets[2], sets[3]]));
@@ -1254,9 +1260,9 @@ mod tests {
         let k = keys(3);
         let (pool, a, b) = (k[0], k[1], k[2]);
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![pool], Vec::new());
-        j.created(2, &[2; 4], vec![a, b], vec![pool]);
-        j.undid(3, &[3; 4], vec![a, b], vec![pool]);
+        j.created(1, [1; 4], vec![pool], Vec::new());
+        j.created(2, [2; 4], vec![a, b], vec![pool]);
+        j.undid(3, [3; 4], vec![a, b], vec![pool]);
 
         // Every set is gone, so the allocate describes nothing and neither does the free.
         let out = j.retained(&Some_(vec![pool]));
@@ -1279,8 +1285,8 @@ mod tests {
         let k = keys(1);
         let memory = k[0];
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![memory], Vec::new());
-        j.undid(2, &[2; 4], vec![memory], Vec::new());
+        j.created(1, [1; 4], vec![memory], Vec::new());
+        j.undid(2, [2; 4], vec![memory], Vec::new());
 
         // The object is gone from the table, and nothing holds it: neither entry describes
         // anything, which is the ordinary allocate-then-free.
@@ -1299,8 +1305,8 @@ mod tests {
     #[test]
     fn a_rings_create_routes_to_the_context_and_dies_with_the_ring() {
         let mut j = Journal::new();
-        j.ring_created(1, &[1; 4], r(0xaa));
-        j.ring(2, &[2; 4], r(0xaa));
+        j.ring_created(1, [1; 4], r(0xaa));
+        j.ring(2, [2; 4], r(0xaa));
         let out = j.retained(&Some_(vec![]));
         assert_eq!(out.len(), 2);
         assert!(out[0].ring_key.is_none(), "the create replays before the ring exists");
@@ -1322,9 +1328,9 @@ mod tests {
     #[test]
     fn ring_state_is_latest_wins_and_dies_with_its_ring() {
         let mut j = Journal::new();
-        j.ring_latest(7, &[1; 4], Owner::Ring(r(0xaa)), Some(r(0xaa)));
-        j.ring_latest(7, &[2; 4], Owner::Ring(r(0xaa)), Some(r(0xaa)));
-        j.ring_latest(7, &[3; 4], Owner::Ring(r(0xbb)), Some(r(0xbb)));
+        j.ring_latest(7, [1; 4], Owner::Ring(r(0xaa)), Some(r(0xaa)));
+        j.ring_latest(7, [2; 4], Owner::Ring(r(0xaa)), Some(r(0xaa)));
+        j.ring_latest(7, [3; 4], Owner::Ring(r(0xbb)), Some(r(0xbb)));
         assert_eq!(j.retained(&Some_(vec![])).len(), 2);
         j.ring_gone(r(0xaa));
         let out = j.retained(&Some_(vec![]));
@@ -1340,8 +1346,8 @@ mod tests {
     #[test]
     fn ring_state_of_two_rings_sharing_a_route_stays_apart() {
         let mut j = Journal::new();
-        j.ring_latest(7, &[0xaa; 4], Owner::Ring(r(0xaa)), None);
-        j.ring_latest(7, &[0xbb; 4], Owner::Ring(r(0xbb)), None);
+        j.ring_latest(7, [0xaa; 4], Owner::Ring(r(0xaa)), None);
+        j.ring_latest(7, [0xbb; 4], Owner::Ring(r(0xbb)), None);
         let out = j.retained(&Some_(vec![]));
         assert_eq!(out.len(), 2, "one slot per owner, not per route");
         assert!(out.iter().all(|e| e.ring_key.is_none()), "both replay on the context: {out:?}");
@@ -1352,8 +1358,8 @@ mod tests {
     #[test]
     fn ring_state_sharing_a_route_still_dies_with_its_own_ring() {
         let mut j = Journal::new();
-        j.ring_latest(7, &[0xaa; 4], Owner::Ring(r(0xaa)), None);
-        j.ring_latest(7, &[0xbb; 4], Owner::Ring(r(0xbb)), None);
+        j.ring_latest(7, [0xaa; 4], Owner::Ring(r(0xaa)), None);
+        j.ring_latest(7, [0xbb; 4], Owner::Ring(r(0xbb)), None);
         j.ring_gone(r(0xaa));
         let out = j.retained(&Some_(vec![]));
         assert_eq!(out.len(), 1);
@@ -1364,8 +1370,8 @@ mod tests {
     fn a_journal_round_trips_through_its_own_format() {
         let k = keys(1);
         let mut j = Journal::new();
-        j.created(1, &[1, 2, 3, 4, 5, 6], vec![k[0]], Vec::new());
-        j.ring(2, &[9; 8], r(0xdead_beef));
+        j.created(1, [1, 2, 3, 4, 5, 6], vec![k[0]], Vec::new());
+        j.ring(2, [9; 8], r(0xdead_beef));
         let blob = j.export(&Some_(vec![k[0]])).expect("something to say");
         let back = parse(&blob).expect("parses");
         assert_eq!(back.len(), 2);
@@ -1388,11 +1394,11 @@ mod tests {
         let mut j = Journal::new();
         // Interleaved on purpose: buffer A, a create, buffer B, A again, then ring state. Held
         // apart by container, these come back out in none of their storage orders.
-        j.recorded(10, &[1; 4], buf_a, Recording::Resets, Vec::new()); // seq 1
-        j.created(20, &[2; 4], vec![k[0]], Vec::new()); // seq 2
-        j.recorded(11, &[3; 4], buf_b, Recording::Resets, Vec::new()); // seq 3
-        j.recorded(12, &[4; 4], buf_a, Recording::Adds, Vec::new()); // seq 4
-        j.ring(30, &[5; 4], r(0xfeed)); // seq 5
+        j.recorded(10, [1; 4], buf_a, Recording::Resets, Vec::new()); // seq 1
+        j.created(20, [2; 4], vec![k[0]], Vec::new()); // seq 2
+        j.recorded(11, [3; 4], buf_b, Recording::Resets, Vec::new()); // seq 3
+        j.recorded(12, [4; 4], buf_a, Recording::Adds, Vec::new()); // seq 4
+        j.ring(30, [5; 4], r(0xfeed)); // seq 5
 
         let back = parse(&j.export(&Some_(vec![k[0], buf_a, buf_b])).expect("something to say"))
             .expect("parses");
@@ -1414,20 +1420,20 @@ mod tests {
     /// a create kept only by reference from a live entry, and a free kept only by its create.
     fn a_journal_of_everything(k: &[ObjectKey]) -> Journal {
         let mut j = Journal::new();
-        j.created(1, &[1; 4], vec![k[0]], Vec::new()); // plain live create
-        j.created(2, &[2; 4], vec![k[3]], Vec::new()); // dead, but referenced below
-        j.created(3, &[3; 4], vec![k[1]], vec![k[3]]); // drags the dead one in
-        j.created(4, &[4; 4], vec![k[4]], Vec::new()); // dead and referenced by nothing
-        j.created(5, &[5; 4], vec![k[6], k[7]], Vec::new()); // the buffers' allocate
-        j.mutated(6, &[6; 4], vec![k[2]], vec![k[0]]); // a bind into a live object
-        j.mutated(7, &[7; 4], vec![k[5]], Vec::new()); // a bind into a dead one
-        j.undid(8, &[8; 4], vec![k[3]], Vec::new()); // a free whose create is kept
-        j.undid(9, &[9; 4], vec![k[4]], Vec::new()); // a free whose create is not
-        j.recorded(10, &[10; 4], k[6], Recording::Resets, Vec::new());
-        j.recorded(11, &[11; 4], k[6], Recording::Adds, vec![k[0]]);
-        j.recorded(12, &[12; 4], k[7], Recording::Resets, Vec::new());
-        j.ring_created(13, &[13; 4], r(0xaa));
-        j.ring_latest(14, &[14; 4], Owner::Ring(r(0xaa)), Some(r(0xaa)));
+        j.created(1, [1; 4], vec![k[0]], Vec::new()); // plain live create
+        j.created(2, [2; 4], vec![k[3]], Vec::new()); // dead, but referenced below
+        j.created(3, [3; 4], vec![k[1]], vec![k[3]]); // drags the dead one in
+        j.created(4, [4; 4], vec![k[4]], Vec::new()); // dead and referenced by nothing
+        j.created(5, [5; 4], vec![k[6], k[7]], Vec::new()); // the buffers' allocate
+        j.mutated(6, [6; 4], vec![k[2]], vec![k[0]]); // a bind into a live object
+        j.mutated(7, [7; 4], vec![k[5]], Vec::new()); // a bind into a dead one
+        j.undid(8, [8; 4], vec![k[3]], Vec::new()); // a free whose create is kept
+        j.undid(9, [9; 4], vec![k[4]], Vec::new()); // a free whose create is not
+        j.recorded(10, [10; 4], k[6], Recording::Resets, Vec::new());
+        j.recorded(11, [11; 4], k[6], Recording::Adds, vec![k[0]]);
+        j.recorded(12, [12; 4], k[7], Recording::Resets, Vec::new());
+        j.ring_created(13, [13; 4], r(0xaa));
+        j.ring_latest(14, [14; 4], Owner::Ring(r(0xaa)), Some(r(0xaa)));
         j
     }
 
@@ -1462,8 +1468,8 @@ mod tests {
 
         // The world moves on, identically for both.
         for j in [&mut compacted, &mut twin] {
-            j.recorded(20, &[20; 4], k[6], Recording::Resets, Vec::new());
-            j.mutated(21, &[21; 4], vec![k[2]], vec![k[1]]);
+            j.recorded(20, [20; 4], k[6], Recording::Resets, Vec::new());
+            j.mutated(21, [21; 4], vec![k[2]], vec![k[1]]);
         }
 
         // ...and more of it dies: k[1] and one of the buffers are gone by the second export.
@@ -1479,7 +1485,7 @@ mod tests {
     fn a_length_the_blob_does_not_have_is_refused() {
         let k = keys(1);
         let mut j = Journal::new();
-        j.created(1, &[1, 2, 3, 4, 5, 6], vec![k[0]], Vec::new());
+        j.created(1, [1, 2, 3, 4, 5, 6], vec![k[0]], Vec::new());
         let blob = j.export(&Some_(vec![k[0]])).expect("something to say");
         for n in 0..blob.len() {
             assert!(parse(&blob[..n]).is_err(), "a blob cut at {n} must be refused");

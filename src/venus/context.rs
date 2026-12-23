@@ -1554,7 +1554,8 @@ fn record(
     // to answer into. Stripping it here rather than at replay keeps the stored bytes honest about
     // what will be fed back: the loop's `wants_reply` reads a flag the journal has already
     // cleared, which is why a replayed stream needs no reply buffer at all.
-    let wire = strip_reply_flag(wire);
+    // Copied out only by a command that is kept: most of a frame's submits are not.
+    let kept = || strip_reply_flag(wire);
 
     let key_of = |ids: &[ObjectId]| -> Vec<ObjectKey> {
         let t = h.objects.borrow();
@@ -1563,7 +1564,7 @@ fn record(
 
     match note {
         Some(Note::RingCreated(ring)) => {
-            h.journal.ring_created(cmd_type, &wire, ring);
+            h.journal.ring_created(cmd_type, kept(), ring);
             return;
         }
         Some(Note::RingGone(ring)) => {
@@ -1576,7 +1577,7 @@ fn record(
         Some(Note::RingSeqno(ring)) => {
             // Owned by the ring it names, routed to the context's decoder -- the stream it came
             // in on, and the only one that will accept it. See `Journal::ring_latest`.
-            h.journal.ring_latest(cmd_type, &wire, Owner::Ring(ring), None);
+            h.journal.ring_latest(cmd_type, kept(), Owner::Ring(ring), None);
             return;
         }
         Some(Note::PoolReset(buffers)) => {
@@ -1596,7 +1597,7 @@ fn record(
                 let keys = |of: Vec<(ObjectKey, bool)>| of.into_iter().map(|(k, _)| k).collect();
                 (keys(sets), keys(refs))
             };
-            h.journal.updated(cmd_type, &wire, sets, refs, &update);
+            h.journal.updated(cmd_type, kept(), sets, refs, &update);
             return;
         }
         None => {}
@@ -1617,7 +1618,7 @@ fn record(
         // about, and is legal on either -- the context's own window is the context's state.
         // `vkSubmitVirtqueueSeqnoMESA` is the case where they differ, and it comes through
         // `Note::RingSeqno` above.
-        h.journal.ring_latest(cmd_type, &wire, route.map_or(Owner::Context, Owner::Ring), route);
+        h.journal.ring_latest(cmd_type, kept(), route.map_or(Owner::Context, Owner::Ring), route);
         return;
     }
 
@@ -1625,7 +1626,7 @@ fn record(
     // table grew under, which the table itself just said. A command that made nothing is not one,
     // however it is spelled.
     if !made.is_empty() {
-        h.journal.created(cmd_type, &wire, made, key_of(&named));
+        h.journal.created(cmd_type, kept(), made, key_of(&named));
         return;
     }
 
@@ -1643,7 +1644,7 @@ fn record(
             return;
         };
         let refs = key_of(named.get(1..).unwrap_or_default());
-        h.journal.recorded(cmd_type, &wire, buffer, class, refs);
+        h.journal.recorded(cmd_type, kept(), buffer, class, refs);
         return;
     }
 
@@ -1657,7 +1658,7 @@ fn record(
             h.journal.skip(cmd_type);
             return;
         }
-        h.journal.undid(cmd_type, &wire, unmade, key_of(&named));
+        h.journal.undid(cmd_type, kept(), unmade, key_of(&named));
         return;
     }
 
@@ -1685,7 +1686,7 @@ fn record(
             h.journal.skip(cmd_type);
             return;
         }
-        h.journal.mutated(cmd_type, &wire, about, refs);
+        h.journal.mutated(cmd_type, kept(), about, refs);
         return;
     }
 
