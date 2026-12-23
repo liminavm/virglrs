@@ -9,15 +9,15 @@ Process: limina's `docs/reviews/README.md`. The reviewers and verifiers read cod
 | O1 | A classic journal still replays state that names freed resources or left-out objects, and one drop refuses the restore | bug | high | confirmed | fixed in 2fd52a9 |
 | O2 | The fence-depth bound and the parked-query hold wait on each other until a 2 s timeout, on the thread that serves every context | bug | high | confirmed | fixed in 197a1b6 |
 | O3 | The two export filters disagree: a view over a detached but living blob is exported without the blob's type | bug | medium | confirmed | fixed in 2fd52a9 |
-| O4 | Derive the classic journal from what a sub-context holds, with one check of what is still alive | design-change | medium | confirmed | for the owner to decide |
+| O4 | Derive the classic journal from what a sub-context holds, with one check of what is still alive | design-change | medium | confirmed | agreed: option A, the framebuffer keeping its last command |
 | O5 | The account of lost snapshot contents is dropped by the only consumer, so missing textures are silent | mismatch | medium | partly | fixed in 86367ef |
 | O6 | design.md states as open or unserved several things this range closed | mismatch | low | confirmed | fixed in 1eaed06 |
 | A1 | A poisoned venus context marks FATAL on one ring only, so the guest can wait about 15 minutes on another | mismatch | medium | confirmed | fixed in 66c1276 |
 | A2 | The venus journal keeps every descriptor update for the life of its set, so host memory and snapshots grow without bound | bug | high | confirmed | fixed in 4f3c778 |
 | A3 | Replay recreates a destroyed image or buffer without its memory bind, then uses it | mismatch | medium | partly | fixed in cb9122a |
-| A4 | `journal_export` answers `None` for four different things, so a snapshot can be written without the GPU state it needs | design-change | low | partly | for the owner to decide |
-| A5 | The native-context layer is not yet split where the second backend needs it, and its waits hold the whole renderer | design-change | low | partly | for the owner to decide |
-| A6 | Three embedder callbacks are process-wide statics beside a renderer that is otherwise an owned root | design-change | low | confirmed | for the owner to decide |
+| A4 | `journal_export` answers `None` for four different things, so a snapshot can be written without the GPU state it needs | design-change | low | partly | agreed, right after O4: one snapshot per context, with separate parts so that replay keeps its order and memory is still streamed |
+| A5 | The native-context layer is not yet split where the second backend needs it, and its waits hold the whole renderer | design-change | low | partly | left until the i915 backend starts |
+| A6 | Three embedder callbacks are process-wide statics beside a renderer that is otherwise an owned root | design-change | low | confirmed | agreed: one Embedder value given to Renderer::new |
 | A7 | The venus ring path copies each recorded command twice and walks ten tree levels' worth of lookups per draw | cleanup | low | confirmed | the copies in 98aca17; the lookups per draw are left until a measurement asks |
 | A8 | The 'Owed' list and the crate's own status text describe work that is done, and omit what is really owed | cleanup | low | confirmed | fixed in 1eaed06 |
 | T1 | A guest can abort the worker by creating rings, contexts or video codecs until a thread will not start | bug | high | confirmed | fixed in 66c1276; a limit for each context in the commit that adds this line |
@@ -26,7 +26,7 @@ Process: limina's `docs/reviews/README.md`. The reviewers and verifiers read cod
 | T4 | The journal export now leaves out objects over freed resources, but design.md and the webgl rebuild pin still describe them as dropped | mismatch | medium | confirmed | fixed in 1eaed06 |
 | T5 | The list of deliberate differences from the C is missing most of the differences the code and harness call deliberate | mismatch | medium | confirmed | fixed in 1eaed06 |
 | T6 | Design and harness documents state as current several things the code has changed | mismatch | low | confirmed | fixed in 1eaed06 |
-| T7 | Two more process-wide mutable hooks were added where the Renderer could own them | design-change | low | partly | for the owner to decide, with A6 |
+| T7 | Two more process-wide mutable hooks were added where the Renderer could own them | design-change | low | partly | agreed, with A6 |
 
 ## Overall
 
