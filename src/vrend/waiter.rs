@@ -415,6 +415,37 @@ mod tests {
     use crate::vrend::gl::gles::*;
     use crate::vrend::gl::types::GLsizei;
 
+    /// An ask made while the render thread sleeps at the fence depth wakes it there. The ticket it
+    /// waits for comes back only once the ask is served, so nothing else can.
+    #[test]
+    fn an_ask_wakes_a_wait_at_the_fence_depth() {
+        use crate::vrend::in_flight::{Gate, Waited};
+        let bell = Bell::default();
+        let pump = Arc::new(Pump::new(bell.clone()).expect("a socket pair"));
+        let gate = Gate::new(bell);
+        let mut held = Some(gate.ticket());
+        let waiter = std::thread::spawn({
+            let pump = Arc::clone(&pump);
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                pump.ask();
+            }
+        });
+        let patience = std::time::Duration::from_secs(10);
+        let waited = gate.wait_below(1, patience, || {
+            if pump.wanted() {
+                pump.serve(|| drop(held.take()));
+            }
+        });
+        // Released whatever happened, or a failure here would hang on the join.
+        pump.stop();
+        waiter.join().expect("the asking thread");
+        assert!(
+            matches!(waited, Waited::For(d) if d < patience / 2),
+            "slept through it: {waited:?}"
+        );
+    }
+
     const W: u32 = 1024;
     const H: u32 = 1024;
     /// The render's cost, in iterations of the fragment loop: measured 2026-10-02 on an M1 Max at

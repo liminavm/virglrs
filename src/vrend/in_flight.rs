@@ -186,7 +186,8 @@ mod tests {
         });
         match gate.wait_below(2, LONG, || ()) {
             Waited::For(d) => {
-                assert!(d >= hold / 2, "returned after {d:?}, before any ticket came back")
+                assert!(d >= hold / 2, "returned after {d:?}, before any ticket came back");
+                assert!(d < LONG / 2, "slept {d:?}, through the ticket coming back");
             }
             other => panic!("expected to wait for the release, got {other:?}"),
         }

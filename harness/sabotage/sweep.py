@@ -7,15 +7,16 @@ A passing suite says nothing about what it would catch. This says it directly: e
 is a one-line edit that makes the renderer wrong in a way a guest would see, applied to a clean
 tree, tested, and reverted. `RED` is the suite catching it. `SURVIVED` is a hole, named.
 
-    harness/sabotage/sweep.py [pattern ...]
+    harness/sabotage/sweep.py [--check] [pattern ...]
 
 Entries are matched by substring against their name; with none, every entry runs. Each is applied
 alone, so one sabotage never masks another.
 
-The edits are exact string replacements and every one asserts it matched, so an entry whose target
-has been refactored away fails loudly instead of quietly testing nothing -- a sweep that reports
-`RED` for an edit it never made is worse than no sweep. Every target is checked up front, before
-anything is built, so a refactor costs one message naming all of them.
+The edits are exact string replacements and every target must be in its file exactly once, so an
+entry whose target has been refactored away, or now matches a second place, fails loudly instead of
+quietly testing nothing or the wrong thing -- a sweep that reports `RED` for an edit it never made
+is worse than no sweep. Every target is checked up front, before anything is built, so a refactor
+costs one message naming all of them. `--check` stops there: it builds nothing.
 """
 
 import os
@@ -1301,8 +1302,8 @@ SABOTAGES = [
     (
         'a second replay_begin drops the journal the first was handed',
         'src/venus/context.rs',
-        '        self.replay.get_or_insert_with(Replay::default);',
-        '        self.replay = Some(Replay::default());',
+        '        self.replay.get_or_insert_with(|| Replay { ghosted_at_begin, ..Replay::default() });',
+        '        self.replay = Some(Replay { ghosted_at_begin, ..Replay::default() });',
         'a_replay_begun_twice_keeps_the_journal_it_was_handed',
     ),
     (
@@ -2487,8 +2488,10 @@ SABOTAGES = [
     (
         'an export of a handle naming nothing is answered as not exportable',
         'src/renderer.rs',
-        """        self.with_resource(handle, |_| ()).ok_or(Error::NoResource)?;""",
-        """        self.with_resource(handle, |_| ());""",
+        """        self.with_resource(handle, |_| ()).ok_or(Error::NoResource)?;
+        // A surface first""",
+        """        self.with_resource(handle, |_| ());
+        // A surface first""",
         'an_export_of_nothing_is_not_an_export_refused',
     ),
     (
@@ -6093,6 +6096,76 @@ SABOTAGES = [
         """        *word = ((u >> 16 << 8) as u32).to_ne_bytes();""",
         'a_24_bit_depth_reads_back_as_written',
     ),
+    (
+        'a rebuild binds an index buffer the guest freed',
+        'src/vrend/journal.rs',
+        '                *buffer = buffer.filter(|b| (self.resource)(b.resource));\n',
+        '                let _ = buffer;\n',
+        'a_freed_index_buffer_is_not_bound_by_a_rebuild',
+    ),
+    (
+        'a rebuild binds a uniform buffer the guest freed',
+        'src/vrend/journal.rs',
+        '            Command::SetUniformBuffer { resource, .. } => self.keep_resource(resource),\n',
+        '            Command::SetUniformBuffer { .. } => {}\n',
+        'a_freed_uniform_buffer_is_not_bound_by_a_rebuild',
+    ),
+    (
+        'a rebuild attaches a surface that is not exported',
+        'src/vrend/journal.rs',
+        '                cbufs.iter_mut().for_each(|c| self.keep_object(c));\n',
+        '                let _ = cbufs;\n',
+        'are_not_bound_by_a_rebuild',
+    ),
+    (
+        'a rebuild feeds a framebuffer left with no surface, which is refused',
+        'src/vrend/journal.rs',
+        '                && cbufs.iter().all(Option::is_none)\n',
+        '                && cbufs.is_empty()\n',
+        'bound_by_a_rebuild',
+    ),
+    (
+        'a rebuild names a reused handle for the object an older command named',
+        'src/vrend/context.rs',
+        '.is_some_and(|(at, o)| at.seq < seq && o.resource().is_none_or(held))',
+        '.is_some_and(|(at, o)| at.seq != seq && o.resource().is_none_or(held))',
+        'a_surface_destroyed_while_bound_is_not_bound_by_a_rebuild',
+    ),
+    (
+        'a rebuild fills a sampler unit with a view that is not exported',
+        'src/vrend/context/units.rs',
+        '.filter(|h| there(*h))',
+        '.filter(|h| there(*h) || true)',
+        'are_not_bound_by_a_rebuild',
+    ),
+    (
+        "a view over a detached resource is exported without the resource's type",
+        'src/vrend/resource.rs',
+        ' || named.contains(*handle))',
+        ' || (false && named.contains(*handle)))',
+        'a_view_over_a_detached_resource_is_exported_with_its_type',
+    ),
+    (
+        'an ask does not wake a render thread held at the fence depth',
+        'src/vrend/waiter.rs',
+        '        self.held.ring();\n',
+        '',
+        'an_ask_wakes_a_wait_at_the_fence_depth',
+    ),
+    (
+        'a render thread held at the fence depth sleeps through what the waiter asks',
+        'src/vrend/vrend.rs',
+        'w.pump().wanted())',
+        'w.pump().wanted() && false)',
+        'a_batch_held_at_the_fence_depth_answers_the_query_ahead_of_it',
+    ),
+    (
+        'a ticket given back wakes nobody',
+        'src/vrend/in_flight.rs',
+        '        self.0.bell.ring();\n',
+        '',
+        'at_the_limit_waits_for_a_ticket_to_come_back',
+    ),
 ]
 
 # Not here, and deliberately: "the ring loop never calls `wait_ring.changed()` after advancing the
@@ -6155,24 +6228,29 @@ def separate(filt):
 
 
 def main():
-    patterns = sys.argv[1:]
+    check_only = '--check' in sys.argv[1:]
+    patterns = [a for a in sys.argv[1:] if a != '--check']
     chosen = [s for s in SABOTAGES if not patterns or any(p in s[0] for p in patterns)]
     if not chosen:
         sys.exit('no sabotage matches %r' % patterns)
 
+    # Every target, before any building. This is what makes a refactor cost one message naming all
+    # of them rather than a build's wait followed by an abort on the first, and another on the
+    # next. Exactly once: a target in two places would edit whichever came first.
+    stale = [(n, r, c) for n, r, old, _, _ in SABOTAGES
+             if (c := (ROOT / r).read_text().count(old)) != 1]
+    if stale:
+        sys.exit(
+            'sabotage targets not in the tree exactly once -- fix or retire each:\n'
+            + '\n'.join('  %s\n    %s, %d times' % s for s in stale)
+        )
+    if check_only:
+        print('%d sabotage targets, each in its file once' % len(SABOTAGES))
+        return 0
+
     dirty = run(['git', 'status', '--porcelain'], cwd=ROOT).stdout.strip()
     if dirty:
         sys.exit('the tree has uncommitted changes; sweep would restore over them:\n' + dirty)
-
-    # Every target, before any building. The per-entry assert below is the guarantee that an edit
-    # was made; this is what makes a refactor cost one message naming all of them rather than a
-    # build's wait followed by an abort on the first, and another on the next.
-    stale = [(n, r) for n, r, old, _, _ in SABOTAGES if old not in (ROOT / r).read_text()]
-    if stale:
-        sys.exit(
-            'sabotage targets no longer in the tree -- fix or retire each:\n'
-            + '\n'.join('  %s\n    %s' % (n, r) for n, r in stale)
-        )
 
     started = time.monotonic()
     baseline = run(['cargo', 'test'])
