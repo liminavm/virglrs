@@ -9,6 +9,9 @@
 //! counted here and refused well before the host would, and a refusal, like the host's own, is an
 //! answer its caller has to give the guest -- never a panic, which would end the whole VM.
 //!
+//! A context has a limit of its own below that one, so that one process that asks for more than it
+//! could use does not leave the compositor without a thread for its next ring.
+//!
 //! The renderer's own threads, of which there are a fixed few, are started without this.
 
 use std::io::{Error, ErrorKind};
@@ -20,11 +23,16 @@ use std::thread::JoinHandle;
 /// others, and a desktop session with a browser open has some dozens of rings.
 const MOST: usize = 1024;
 
+/// How many of those one context may have.
+const EACH: usize = 256;
+
 /// The right to start one. One limit however many clones there are.
 #[derive(Clone)]
 pub struct Threads {
     running: Arc<AtomicUsize>,
     most: usize,
+    /// The limit this one is a share of.
+    whole: Option<Arc<Threads>>,
 }
 
 impl Default for Threads {
@@ -33,8 +41,13 @@ impl Default for Threads {
     }
 }
 
-/// One thread's place under the limit, given back when the thread is done, or was not started.
-struct Place(Arc<AtomicUsize>);
+/// One thread's place under the limit, and under the one that is a share of, given back when the
+/// thread is done, or was not started.
+#[derive(Debug)]
+struct Place(
+    Arc<AtomicUsize>,
+    #[expect(dead_code, reason = "held for its drop")] Option<Box<Place>>,
+);
 
 impl Drop for Place {
     fn drop(&mut self) {
@@ -44,7 +57,16 @@ impl Drop for Place {
 
 impl Threads {
     fn up_to(most: usize) -> Threads {
-        Threads { running: Arc::default(), most }
+        Threads { running: Arc::default(), most, whole: None }
+    }
+
+    /// One context's share: at most [`EACH`], and no more than there are for everyone.
+    pub fn share(&self) -> Threads {
+        Threads {
+            most: EACH.min(self.most),
+            whole: Some(Arc::new(self.clone())),
+            ..Threads::up_to(0)
+        }
     }
 
     /// A limit of its own, for a test that wants to reach it.
@@ -59,10 +81,10 @@ impl Threads {
         name: String,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> std::io::Result<JoinHandle<T>> {
-        let place = self.place().ok_or_else(|| {
+        let place = self.place().map_err(|most| {
             Error::new(
                 ErrorKind::QuotaExceeded,
-                format!("the guest already has {} threads running here", self.most),
+                format!("the guest already has {most} threads running here"),
             )
         })?;
         std::thread::Builder::new().name(name).spawn(move || {
@@ -71,10 +93,12 @@ impl Threads {
         })
     }
 
-    fn place(&self) -> Option<Place> {
+    /// A place, or the limit that has none left.
+    fn place(&self) -> Result<Place, usize> {
+        let whole = self.whole.as_ref().map(|w| w.place()).transpose()?.map(Box::new);
         let before = self.running.fetch_add(1, Ordering::Relaxed);
-        let place = Place(Arc::clone(&self.running));
-        (before < self.most).then_some(place)
+        let place = Place(Arc::clone(&self.running), whole);
+        if before < self.most { Ok(place) } else { Err(self.most) }
     }
 }
 
@@ -99,5 +123,19 @@ mod tests {
         threads.start("fourth".into(), || ()).expect("the first is done").join().unwrap();
         end.send(()).unwrap();
         third.join().unwrap().unwrap();
+    }
+
+    /// One context at its limit leaves room for the next, and gives back what it had of both.
+    #[test]
+    fn one_context_cannot_have_them_all() {
+        let all = Threads::for_test(EACH + 1);
+        let (greedy, other) = (all.share(), all.share());
+        let places: Vec<Place> = (0..EACH).map(|_| greedy.place().expect("room")).collect();
+        assert_eq!(greedy.place().err(), Some(EACH));
+        let last = other.place().expect("the other has room");
+        assert_eq!(other.place().err(), Some(EACH + 1), "and then nobody has");
+        drop((places, last));
+        assert_eq!(all.running.load(Ordering::Relaxed), 0);
+        assert_eq!(greedy.running.load(Ordering::Relaxed), 0);
     }
 }

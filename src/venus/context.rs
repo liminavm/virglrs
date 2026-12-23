@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ids::{ContextId, ResourceHandle, RingId};
+use crate::threads::Threads;
 
 use super::cs::Handle;
 use super::cs::{AllOfIt, Decoder, Dispatched, Encoder};
@@ -196,7 +197,7 @@ use super::proto::types::{
     VkPipelineCreateFlags2CreateInfo, VkRayTracingPipelineCreateInfoKHR,
 };
 use super::ring::{ReplyStream, ReplyStreamError, Ring, RingControl, RingError, ShmResources};
-use super::ring_thread::{BarrierWaiter, RingThread, RingWaiter, WaitRing, seqno_ge};
+use super::ring_thread::{BarrierWaiter, RingThread, RingWaiter, STATUS_FATAL, WaitRing, seqno_ge};
 use super::sync;
 use super::updates::{Run, Update};
 use super::vkr::ContextKey;
@@ -310,12 +311,19 @@ struct LiveObjects<'a> {
     /// See [`Context::exports`]. Asked second, because the table answers for everything the guest
     /// still holds and this is only about what it has let go of.
     exports: &'a BTreeMap<ObjectKey, driver::ShareWitness>,
+    resources: &'a dyn ShmResources,
+    ctx: ContextId,
 }
 
 impl journal::Live for LiveObjects<'_> {
     fn holds(&self, key: ObjectKey) -> bool {
         self.objects.borrow().holds(key)
             || self.exports.get(&key).is_some_and(driver::ShareWitness::held)
+    }
+
+    /// The question the replayed allocation asks, of the table it asks.
+    fn importable(&self, resource: ResourceHandle) -> bool {
+        self.resources.bytes(self.ctx, resource).is_some()
     }
 }
 
@@ -622,18 +630,23 @@ impl Context {
         self.replay.is_some()
     }
 
+    /// Where the threads this context asks for come from.
+    pub fn threads(&self) -> &Threads {
+        self.driver.account().threads()
+    }
+
     /// Everything this context would have to be told again, as bytes for the VMM to store.
     ///
     /// `None` when there is nothing to say, which is not the same as an empty blob: a caller that
     /// stored zero bytes and later restored them would have rebuilt nothing and been told it
     /// succeeded.
-    pub fn journal_export(&self) -> Option<Vec<u8>> {
-        self.journal.export(&self.live())
+    pub fn journal_export(&self, resources: &dyn ShmResources) -> Option<Vec<u8>> {
+        self.journal.export(&self.live(resources))
     }
 
     /// What is still true of this context, for the journal to measure its entries against.
-    fn live(&self) -> LiveObjects<'_> {
-        LiveObjects { objects: &self.objects, exports: &self.exports }
+    fn live<'a>(&'a self, resources: &'a dyn ShmResources) -> LiveObjects<'a> {
+        LiveObjects { objects: &self.objects, exports: &self.exports, resources, ctx: self.id() }
     }
 
     /// Plant an export witness without going through Vulkan.
@@ -870,7 +883,7 @@ impl Context {
         );
         // Here and nowhere inside the loop: measuring what is still live reads the object table,
         // and a handler may be holding it. The batch is over, so nothing is.
-        self.collect_journal();
+        self.collect_journal(resources);
         match suspended {
             Some((consumed, on)) => Submitted::Waiting { consumed, on },
             None => Submitted::Done,
@@ -884,12 +897,13 @@ impl Context {
     ///
     /// Costs two lengths on the batches where nothing is due, which is nearly all of them. When it
     /// does run it is a walk of everything, paid for by the doubling rule that triggered it.
-    fn collect_journal(&mut self) {
+    fn collect_journal(&mut self, resources: &dyn ShmResources) {
         if !self.journal.due() {
             return;
         }
         // Disjoint fields rather than `self.live()`: the journal is taken mutably here.
-        let live = LiveObjects { objects: &self.objects, exports: &self.exports };
+        let ctx = self.id();
+        let live = LiveObjects { objects: &self.objects, exports: &self.exports, resources, ctx };
         self.journal.compact(&live);
         // The export record is the same kind of pile. An entry whose key is gone and whose share
         // nobody holds can never answer anything again, for the reason `compact` documents.
@@ -1600,6 +1614,10 @@ fn record(
             h.journal.updated(cmd_type, kept(), sets, refs, &update);
             return;
         }
+        Some(Note::Imported(resource)) => {
+            h.journal.imported(cmd_type, kept(), made, key_of(&named), resource);
+            return;
+        }
         None => {}
     }
 
@@ -2057,6 +2075,8 @@ enum Note {
     /// what an update is kept for, and only the handler has both the set's layout and the object
     /// table to say it with.
     Updated(Update),
+    /// The memory it allocated is an alias of this resource.
+    Imported(ResourceHandle),
 }
 
 /// What a handler asks of the batch loop about the command it just ran.
@@ -3061,6 +3081,7 @@ impl Commands for Handlers<'_> {
             Some(Err(why)) => return self.reject(why),
             Some(Ok(info)) => info,
         };
+        let import = driver::imported_resource(info.pNext).flatten();
         // Read out of `self` before the driver takes it mutably: both are plain copies of a
         // shared reference and an id, so the resolver borrows nothing the driver also wants.
         let (resources, ctx) = (self.resources, self.ctx);
@@ -3078,6 +3099,9 @@ impl Commands for Handlers<'_> {
             e.ret()
         });
         args.ret = host.err().unwrap_or(VkResult::VK_SUCCESS);
+        if host.is_ok() {
+            self.note = import.map(Note::Imported);
+        }
         self.plant("vkAllocateMemory", args.pMemory(), args.handle_pMemory_mut(), host);
     }
 
@@ -3893,7 +3917,11 @@ impl Commands for Handlers<'_> {
         // no-time -- and it is refused rather than substituted, before the ring is registered, so
         // nothing has to be unwound.
         if let Some(want) = monitor_period(info) {
+            // The poison tells the rings that are registered, and a refusal here is of one that is
+            // not, which the guest may already be waiting on.
+            let tell = || ring.control.set_bits(STATUS_FATAL);
             let Some(period_us) = want else {
+                tell();
                 self.reject("asked to be monitored with a reporting period of zero");
                 return;
             };
@@ -3905,6 +3933,7 @@ impl Commands for Handlers<'_> {
                         Ok(m) => m,
                         Err(why) => {
                             eprintln!("[virglrs] ctx {}: no ring monitor: {why}", self.ctx);
+                            tell();
                             self.reject("asked for a ring monitor there is no thread for");
                             return;
                         }
@@ -7615,7 +7644,10 @@ mod tests {
         assert_eq!(ctx.journal_seq(), Seq(1), "the recorder saw the command the dispatcher did");
         // It created nothing, so it is retained as nothing -- and named, not merely counted.
         assert_eq!(ctx.journal_transient(), vec![("vkDestroyInstance", 1)]);
-        assert!(ctx.journal_export().is_none(), "a journal of nothing exports nothing");
+        assert!(
+            ctx.journal_export(&NO_RESOURCES).is_none(),
+            "a journal of nothing exports nothing"
+        );
     }
 
     /// A window in the ring resource, for the reply-stream tests.
@@ -7838,7 +7870,7 @@ mod tests {
         );
         ctx.replay_begin();
         assert!(ctx.submit(&wire_create_ring(7, &ring_info()), &todo, &g, &t).ran());
-        let blob = ctx.journal_export().expect("a ring to rebuild");
+        let blob = ctx.journal_export(&t).expect("a ring to rebuild");
 
         let mut back = Context::new(
             ContextKey::for_test(ContextId::new(1).unwrap()),
@@ -11198,6 +11230,23 @@ mod tests {
         wire_create_ring(ring, &info)
     }
 
+    /// A ring that asked to be monitored, with no thread to do it, is told that its context is
+    /// dead: the guest reads its status before it has waited for anything else.
+    #[test]
+    fn a_ring_there_is_no_monitor_for_is_told() {
+        let (t, g, todo) = (ring_table(), crate::vulkan::global(), Unimplemented::default());
+        let mut ctx = Context::new(
+            ContextKey::for_test(ContextId::new(1).unwrap()),
+            &Budget::with_threads(0),
+            String::new(),
+        );
+        ctx.replay_begin();
+        let sent = ctx.submit(&wire_monitored_ring(7, 1_000), &todo, &g, &t);
+        assert!(!sent.ran(), "there is no thread");
+        let status = t.1.load_u32(ring_info().statusOffset).expect("in the mapping");
+        assert_ne!(status & STATUS_FATAL, 0);
+    }
+
     /// A monitored ring is stamped, and the stamping outlives every command that set it up.
     ///
     /// The guest's `vn_relax` clears this bit at the start of any wait and, seconds later,
@@ -11503,7 +11552,7 @@ mod tests {
             );
         }
 
-        let blob = ctx.journal_export().expect("the journal has rings to rebuild");
+        let blob = ctx.journal_export(&t).expect("the journal has rings to rebuild");
 
         let mut back = Context::new(
             ContextKey::for_test(ContextId::new(1).unwrap()),
@@ -11551,7 +11600,7 @@ mod tests {
             "live value only rises"
         );
 
-        let blob = ctx.journal_export().expect("something to rebuild");
+        let blob = ctx.journal_export(&t).expect("something to rebuild");
         let mut back = Context::new(
             ContextKey::for_test(ContextId::new(1).unwrap()),
             &Budget::with_cap(None, false),
@@ -11584,7 +11633,7 @@ mod tests {
         );
         ctx.replay_begin();
         assert!(ctx.submit(&wire_create_ring(7, &ring_info()), &todo, &g, &t).ran());
-        let blob = ctx.journal_export().expect("a ring to rebuild");
+        let blob = ctx.journal_export(&t).expect("a ring to rebuild");
 
         let mut back = Context::new(
             ContextKey::for_test(ContextId::new(1).unwrap()),
@@ -12103,6 +12152,94 @@ mod tests {
             "which is still set, for the guest configured to wait for it"
         );
         assert_eq!(ASKED.with(Cell::get), 1, "and the driver was never asked");
+
+        h.driver.abandon_planted();
+    }
+
+    /// An allocation that is an alias of a resource says so to the journal, which asks after the
+    /// resource before it has a replay make the memory again.
+    #[test]
+    fn an_import_is_journaled_with_the_resource_it_names() {
+        use super::super::proto::types::{
+            VkAllocationCallbacks, VkDeviceSize, VkImportMemoryResourceInfoMESA,
+            VkMemoryAllocateInfo, VkMemoryPropertyFlags, VkStructureType,
+            vn_command_vkAllocateMemory as Alloc,
+        };
+
+        const DEVICE: u64 = 3;
+        unsafe extern "C" fn allocate(
+            _d: VkDevice,
+            _info: *const VkMemoryAllocateInfo,
+            _a: *const VkAllocationCallbacks,
+            out: *mut VkDeviceMemory,
+        ) -> VkResult {
+            // SAFETY: the caller's local.
+            unsafe { *out = VkDeviceMemory::forged(0x9000) };
+            VkResult::VK_SUCCESS
+        }
+        unsafe extern "C" fn free(
+            _d: VkDevice,
+            _m: VkDeviceMemory,
+            _a: *const VkAllocationCallbacks,
+        ) {
+        }
+
+        let table = ring_table();
+        let objects = Shared::new();
+        let todo = Unimplemented::default();
+        let global = crate::vulkan::global();
+        let mut driver = Driver::new(Account::for_test(None));
+        let mut fns = crate::vulkan::Device::default();
+        fns.plant_vkAllocateMemory(allocate);
+        fns.plant_vkFreeMemory(free);
+        driver.plant_device(VkDevice::forged(DEVICE), fns);
+        // Host-visible and coherent, as memory another context can share is.
+        let shared = VkMemoryPropertyFlags(0x2 | 0x4);
+        driver.plant_memory_types(VkDevice::forged(DEVICE), &[shared]);
+        let mut rings = BTreeMap::new();
+        let mut ctx_reply = None;
+        let mut monitor = None;
+        let mut jrnl = Journal::new();
+        let mut h = Handlers {
+            objects: &objects,
+            todo: &todo,
+            driver: &mut driver,
+            global: &global,
+            ctx: ContextId::new(1).expect("1 is not zero"),
+            ask: None,
+            resources: &table,
+            rings: &mut rings,
+            monitor: &mut monitor,
+            replaying: false,
+            depth: 0,
+            answer: None,
+            own_wait: None,
+            current_ring: None,
+            reply: &mut ctx_reply,
+            note: None,
+            journal: &mut jrnl,
+            poison: &Poison::default(),
+        };
+        let resource = ring_info().resourceId;
+        let import = VkImportMemoryResourceInfoMESA {
+            sType: VkStructureType::VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA,
+            pNext: core::ptr::null(),
+            resourceId: resource,
+        };
+        let info = VkMemoryAllocateInfo {
+            sType: VkStructureType::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: (&raw const import).cast(),
+            allocationSize: VkDeviceSize(4096),
+            memoryTypeIndex: 0,
+        };
+        let mut out = VkDeviceMemory::forged(0x6001);
+        let mut args = Alloc::default();
+        args.device = VkDevice::forged(DEVICE);
+        args.pAllocateInfo = Some(Decoded::planted(&info));
+        args.plant_pMemory(&mut out);
+        h.vkAllocateMemory(&mut args);
+        assert_eq!(args.ret, VkResult::VK_SUCCESS);
+        assert_eq!(h.note, ResourceHandle::new(resource).map(Note::Imported));
 
         h.driver.abandon_planted();
     }
@@ -16599,14 +16736,14 @@ mod tests {
         ctx.plant_export(key, &share);
 
         assert!(
-            journal::Live::holds(&ctx.live(), key),
+            journal::Live::holds(&ctx.live(&NO_RESOURCES), key),
             "a share is held, so the allocate that made it must still be exported"
         );
         assert_eq!(ctx.held_allocations(), 1);
 
         drop(share);
         assert!(
-            !journal::Live::holds(&ctx.live(), key),
+            !journal::Live::holds(&ctx.live(&NO_RESOURCES), key),
             "and once the last share goes, nothing is keeping it"
         );
         assert_eq!(ctx.held_allocations(), 0);

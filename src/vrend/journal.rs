@@ -253,7 +253,9 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
 /// Which handles a rebuild will find something under, asked of every one an exported command
 /// carries.
 pub struct Named<'a> {
-    /// Whether the resource is alive, and so re-created before the replay.
+    /// Whether a resource of this name is alive, and so re-created before the replay. Whether it is
+    /// the one the command named is not known: the guest kernel gives a name out again only when
+    /// told to (`virglhack`), and what is lost then is a slot the guest had let go of.
     pub resource: &'a mut dyn FnMut(ResourceHandle) -> bool,
     /// Whether the object is exported, and made before the command that names it.
     pub object: &'a dyn Fn(ObjectHandle) -> bool,
@@ -281,8 +283,12 @@ impl Named<'_> {
                 self.keep_object(zsurf);
                 cbufs.iter_mut().for_each(|c| self.keep_object(c));
             }
-            Command::SetStreamoutTargets { targets, .. } => {
-                targets.iter_mut().for_each(|t| self.keep_object(t));
+            // Destroying one target takes the capture with it, so what stands is no capture.
+            Command::SetStreamoutTargets { append_bitmask, targets } => {
+                if targets.iter().flatten().any(|t| !(self.object)(*t)) {
+                    targets.clear();
+                    *append_bitmask = 0;
+                }
             }
             Command::SetRenderCondition { query, .. } => self.keep_object(query),
             Command::SetVertexBuffers(buffers) => {
@@ -576,6 +582,29 @@ mod tests {
 
     fn feed(seq: u64, sub: u32, chunks: &[Vec<u32>]) -> Entry<'_> {
         Entry { seq: Seq(seq), step: Step::Feed { sub, chunks: Cow::Borrowed(chunks) } }
+    }
+
+    /// Destroying one target ends the capture it was part of. A rebuild that bound the others, with
+    /// a hole where it was, would have the next draw capture into nothing.
+    #[test]
+    fn a_capture_that_lost_a_target_is_exported_as_none() {
+        let h = |n| ObjectHandle::new(n).expect("non-zero");
+        let export = |there: &dyn Fn(ObjectHandle) -> bool| {
+            let mut cmd = Command::SetStreamoutTargets {
+                append_bitmask: 3,
+                targets: vec![Some(h(1)), None, Some(h(2))],
+            };
+            Named { resource: &mut |_| true, object: there }.keep(&mut cmd);
+            cmd
+        };
+        assert!(matches!(
+            export(&|_| true),
+            Command::SetStreamoutTargets { append_bitmask: 3, targets } if targets.len() == 3
+        ));
+        assert!(matches!(
+            export(&|t| t != h(2)),
+            Command::SetStreamoutTargets { append_bitmask: 0, targets } if targets.is_empty()
+        ));
     }
 
     /// `reuse` is an allocation optimization and nothing else: whatever it leaves behind must be

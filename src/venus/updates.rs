@@ -216,6 +216,10 @@ mod tests {
         fn holds(&self, key: ObjectKey) -> bool {
             self.0.contains(&key)
         }
+
+        fn importable(&self, _: crate::ids::ResourceHandle) -> bool {
+            true
+        }
     }
 
     /// What a driver does with the update of `seq`.

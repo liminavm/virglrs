@@ -1612,6 +1612,8 @@ struct RingQueuesInner {
     /// fences that ring is still waiting out. Nothing observes a present's order against a guest
     /// fence -- the guest cannot see it at all -- so it needs a queue of its own and no more.
     present: Mutex<Option<PresentSync>>,
+    /// Whether it has been said that there was no thread for them.
+    unordered: AtomicBool,
     /// Where presented frames are copied to, handed out on the VMM's virtio-gpu thread. See
     /// [`super::present_copy`].
     #[cfg(target_os = "macos")]
@@ -1705,6 +1707,7 @@ impl RingQueues {
                 bound: Mutex::new(BTreeMap::new()),
                 ordered: AtomicU64::new(0),
                 present: Mutex::new(None),
+                unordered: AtomicBool::new(false),
                 #[cfg(target_os = "macos")]
                 copies: Mutex::new(super::present_copy::Ring::new(knobs)),
                 #[cfg(target_os = "macos")]
@@ -1732,6 +1735,7 @@ impl RingQueues {
                 bound: Mutex::new(BTreeMap::new()),
                 ordered: AtomicU64::new(0),
                 present: Mutex::new(None),
+                unordered: AtomicBool::new(false),
                 #[cfg(target_os = "macos")]
                 copies: Mutex::new(super::present_copy::Ring::new(knobs)),
                 #[cfg(target_os = "macos")]
@@ -1941,35 +1945,33 @@ impl RingQueues {
             return false;
         }
         let mut slot = self.inner.present.lock().expect("the present lock is never poisoned");
-        let sync = slot.get_or_insert_with(|| {
+        // One that could not be started is asked for again at the next present: the threads that
+        // were in the way may be gone by then.
+        if slot.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             let going = Arc::new(AtomicBool::new(true));
             let (inner, g) = (Arc::clone(&self.inner), Arc::clone(&going));
             let ctx = self.inner.ctx.get();
-            let thread = self
-                .inner
-                .threads
-                .start(format!("virglrs-ctx{ctx}-present"), move || {
-                    present_thread(&inner, &retire, &rx, &g)
-                })
-                .inspect_err(|why| {
-                    eprintln!("[virglrs] ctx {ctx}: its presents wait for no fence: {why}");
-                })
-                .ok();
-            // With no thread the context presents the way one with no queue does, from here on:
-            // the frame is shown at once, and may be a beat stale.
-            let jobs = thread.is_some().then_some(tx);
-            if jobs.is_some() {
-                eprintln!(
-                    "[virglrs] ctx {ctx}: present fences are ordered on this context's queues"
-                );
+            let thread = self.inner.threads.start(format!("virglrs-ctx{ctx}-present"), move || {
+                present_thread(&inner, &retire, &rx, &g)
+            });
+            match thread {
+                Ok(thread) => {
+                    eprintln!(
+                        "[virglrs] ctx {ctx}: present fences are ordered on this context's queues"
+                    );
+                    *slot = Some(PresentSync { jobs: Some(tx), thread: Some(thread), going });
+                }
+                // Until then the context presents the way one with no queue does: the frame is
+                // shown at once, and may be a beat stale.
+                Err(why) => {
+                    if !self.inner.unordered.swap(true, Ordering::Relaxed) {
+                        eprintln!("[virglrs] ctx {ctx}: its presents wait for no fence: {why}");
+                    }
+                }
             }
-            PresentSync { jobs, thread, going }
-        });
-        let Some(jobs) = sync.jobs.as_ref() else {
-            return false;
-        };
-        jobs.send(job).is_ok()
+        }
+        slot.as_ref().and_then(|s| s.jobs.as_ref()).is_some_and(|jobs| jobs.send(job).is_ok())
     }
 }
 
@@ -16206,7 +16208,7 @@ const MEMORY_PLANE_ASPECTS: [u32; 4] = [
 /// named -- and `Some(None)` is an import naming resource zero, which is no resource the way a
 /// null handle is no image. Both are answered here so that no caller can hold a presence and a
 /// resolution that disagree.
-fn imported_resource(node: *const core::ffi::c_void) -> Option<Option<ResourceHandle>> {
+pub(super) fn imported_resource(node: *const core::ffi::c_void) -> Option<Option<ResourceHandle>> {
     chain_find::<VkImportMemoryResourceInfoMESA>(node).map(|i| ResourceHandle::new(i.resourceId))
 }
 
@@ -23327,9 +23329,13 @@ mod tests {
             .expect_err("no thread to order its fences on");
         d.abandon_planted();
 
-        // One thread is the ring's; there is none for its presents, which wait for no fence then.
+        // One thread is the ring's and another is taken, so there is none for its presents, which
+        // wait for no fence until there is.
+        let threads = Threads::for_test(2);
+        let (leave, stay) = channel::<()>();
+        let taken = threads.start("taken".into(), move || stay.recv()).expect("the first");
         let mut d = Driver::new(Account::for_test(None));
-        d.attach_ring_queues(RingQueues::new(ctx, retire, Threads::for_test(1)));
+        d.attach_ring_queues(RingQueues::new(ctx, retire, threads));
         let mut fns = crate::vulkan::Device::default();
         fns.plant_vkGetDeviceQueue2(get_queue);
         fns.plant_vkCreateFence(create_fence);
@@ -23378,6 +23384,10 @@ mod tests {
         // got before this path existed.
         assert!(!d.ring_queues().fence(RingIdx(RING + 1), FenceId(12)));
         assert_eq!(SUBMITS.load(Ordering::Acquire), 1, "and nothing was submitted for it");
+
+        drop(leave);
+        taken.join().unwrap().unwrap_err();
+        assert!(d.ring_queues().present_fence(Vec::new(), FenceId(13)), "there is a thread now");
 
         d.abandon_planted();
     }

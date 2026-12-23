@@ -20,7 +20,7 @@ Process: limina's `docs/reviews/README.md`. The reviewers and verifiers read cod
 | A6 | Three embedder callbacks are process-wide statics beside a renderer that is otherwise an owned root | design-change | low | confirmed | for the owner to decide |
 | A7 | The venus ring path copies each recorded command twice and walks ten tree levels' worth of lookups per draw | cleanup | low | confirmed | the copies in 98aca17; the lookups per draw are left until a measurement asks |
 | A8 | The 'Owed' list and the crate's own status text describe work that is done, and omit what is really owed | cleanup | low | confirmed | fixed in 1eaed06 |
-| T1 | A guest can abort the worker by creating rings, contexts or video codecs until a thread will not start | bug | high | confirmed | fixed in 66c1276 |
+| T1 | A guest can abort the worker by creating rings, contexts or video codecs until a thread will not start | bug | high | confirmed | fixed in 66c1276; a limit for each context in the commit that adds this line |
 | T2 | The sabotage sweep refuses to run at this head: one target no longer exists, and another edits the wrong function | bug | medium | confirmed | fixed in 2a05eba |
 | T3 | The range's largest new areas, and its latest fixes, have no sabotage entry | mismatch | medium | confirmed | 2a05eba, 07e0b39 and 15f41af; the guards of code that builds only on Linux are left |
 | T4 | The journal export now leaves out objects over freed resources, but design.md and the webgl rebuild pin still describe them as dropped | mismatch | medium | confirmed | fixed in 1eaed06 |

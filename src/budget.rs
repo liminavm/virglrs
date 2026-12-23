@@ -364,6 +364,7 @@ impl<T: crate::surface::Held> crate::surface::Held for Charged<T> {
 pub struct Account {
     budget: Arc<Budget>,
     ctx: ContextKey,
+    threads: Threads,
 }
 
 impl Account {
@@ -375,7 +376,7 @@ impl Account {
         let mut ledger = budget.ledger.lock().expect("the budget ledger");
         let prev = ledger.ctxs.insert(ctx.id(), Slot { ctx, name, live: PerContext::default() });
         assert!(prev.is_none(), "ctx {} opened a second budget account", ctx.id().get());
-        Account { budget: Arc::clone(budget), ctx }
+        Account { budget: Arc::clone(budget), ctx, threads: budget.threads.share() }
     }
 
     /// Take `size` bytes for this context, or say why not.
@@ -405,7 +406,7 @@ impl Account {
 
     /// Where the threads this context asks for come from.
     pub fn threads(&self) -> &Threads {
-        self.budget.threads()
+        &self.threads
     }
 
     /// Whether a refusal should stop this context. See the module doc for why it must, by default.

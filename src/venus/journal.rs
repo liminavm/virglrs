@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::objects::ObjectKey;
 use super::updates::{Update, Updates};
-use crate::ids::RingId;
+use crate::ids::{ResourceHandle, RingId};
 
 /// Where a command sat in the stream. The VMM fences its own rebuilding against these.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -124,6 +124,9 @@ pub(super) struct Entry {
     /// Objects the command named but does not own. Only creates need dragging in, so this holds
     /// the referenced keys and the export resolves them against the creates it knows.
     refs: Vec<ObjectKey>,
+    /// The resource whose bytes the memory this made is an alias of. The allocate replays only
+    /// while there is one, and the guest may let go of it once it has freed the memory.
+    imports: Option<ResourceHandle>,
 }
 
 #[cfg(test)]
@@ -131,7 +134,8 @@ impl Entry {
     /// An entry that says nothing but where it is.
     pub(super) fn for_test(seq: Seq) -> Entry {
         let (wire, refs) = (Vec::new(), Vec::new());
-        Entry { seq, cmd_type: 0, ring_key: None, wire, about: About::Mutated(Vec::new()), refs }
+        let about = About::Mutated(Vec::new());
+        Entry { seq, cmd_type: 0, ring_key: None, wire, about, refs, imports: None }
     }
 }
 
@@ -308,6 +312,19 @@ impl Journal {
         self.push(cmd_type, None, wire, About::Created(keys), refs);
     }
 
+    /// Retain an allocation that is an alias of `resource`, as [`Journal::created`] does any other.
+    pub fn imported(
+        &mut self,
+        cmd_type: u32,
+        wire: impl Into<Vec<u8>>,
+        keys: Vec<ObjectKey>,
+        refs: Vec<ObjectKey>,
+        resource: ResourceHandle,
+    ) {
+        self.created(cmd_type, wire, keys, refs);
+        self.entries.last_mut().expect("just pushed").imports = Some(resource);
+    }
+
     /// Retain a command as part of a command buffer's recording.
     ///
     /// [`Recording::Resets`] is `vkBeginCommandBuffer` and `vkResetCommandBuffer`, which discard
@@ -377,7 +394,8 @@ impl Journal {
     ) {
         let seq = self.seq.advance();
         let about = About::Mutated(sets);
-        let entry = Entry { seq, cmd_type, ring_key: None, wire: wire.into(), about, refs };
+        let entry =
+            Entry { seq, cmd_type, ring_key: None, wire: wire.into(), about, refs, imports: None };
         self.updates.add(entry, update);
     }
 
@@ -424,8 +442,15 @@ impl Journal {
             Owner::Context => About::Context,
             Owner::Ring(ring) => About::Ring(ring),
         };
-        let entry =
-            Entry { seq, cmd_type, ring_key: route, wire: wire.into(), about, refs: Vec::new() };
+        let entry = Entry {
+            seq,
+            cmd_type,
+            ring_key: route,
+            wire: wire.into(),
+            about,
+            refs: Vec::new(),
+            imports: None,
+        };
         self.ring_state.insert(RingSlot { owner, cmd_type }, entry);
     }
 
@@ -445,7 +470,8 @@ impl Journal {
         refs: Vec<ObjectKey>,
     ) {
         let seq = self.seq.advance();
-        self.entries.push(Entry { seq, cmd_type, ring_key, wire: wire.into(), about, refs });
+        let wire = wire.into();
+        self.entries.push(Entry { seq, cmd_type, ring_key, wire, about, refs, imports: None });
     }
 }
 
@@ -456,6 +482,9 @@ impl Journal {
 /// into it would deadlock exactly when a command is being recorded.
 pub trait Live {
     fn holds(&self, key: ObjectKey) -> bool;
+
+    /// Whether memory can still be made an alias of `resource`.
+    fn importable(&self, resource: ResourceHandle) -> bool;
 }
 
 impl Journal {
@@ -608,6 +637,22 @@ impl Journal {
             }
         }
 
+        // Memory the guest freed that aliased a resource it then let go of too. Nothing can make
+        // that again, and a replay that lost a command is refused whole, so an object the guest
+        // destroyed comes back without it.
+        let gone: BTreeSet<ObjectKey> = self
+            .entries
+            .iter()
+            .filter(|e| e.imports.is_some_and(|r| !live.importable(r)))
+            .filter_map(|e| match &e.about {
+                About::Created(keys) if !alive(keys) => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        let can_bind = |i: &usize| all[*i].refs().iter().all(|k| !gone.contains(k));
+
         let standing = self.updates.standing(live);
         let mut keep: BTreeSet<usize> = BTreeSet::new();
         let mut queue: Vec<usize> = Vec::new();
@@ -650,7 +695,11 @@ impl Journal {
                 },
             };
             for r in it.refs().iter().chain(subject) {
-                for &c in creator.get(r).into_iter().chain(binds.get(r).into_iter().flatten()) {
+                for &c in creator
+                    .get(r)
+                    .into_iter()
+                    .chain(binds.get(r).into_iter().flatten().filter(|i| can_bind(i)))
+                {
                     if keep.insert(c) {
                         queue.push(c);
                     }
@@ -787,9 +836,16 @@ mod tests {
 
     /// A `Live` that answers from a set, so retention can be tested without a driver.
     struct Some_(Vec<ObjectKey>);
+    /// A resource the guest has let go of. Every other is there.
+    const GONE: ResourceHandle = ResourceHandle::new(404).unwrap();
+
     impl Live for Some_ {
         fn holds(&self, key: ObjectKey) -> bool {
             self.0.contains(&key)
+        }
+
+        fn importable(&self, resource: ResourceHandle) -> bool {
+            resource != GONE
         }
     }
 
@@ -1183,6 +1239,33 @@ mod tests {
         j.compact(&Some_(vec![buffer]));
         assert_eq!(wires(&j, &[buffer]), all, "and a compaction keeps what an export would");
         assert!(wires(&j, &[]).is_empty(), "with nothing naming it, none of it is wanted");
+    }
+
+    /// The same, where the memory was a client's window: once that is gone too, the image comes
+    /// back without it, for a replay that asks for it loses the command and the whole restore.
+    #[test]
+    fn memory_whose_resource_is_gone_is_not_asked_for_again() {
+        let k = keys(3);
+        let (memory, image, view) = (k[0], k[1], k[2]);
+        let journal = |resource| {
+            let mut j = Journal::new();
+            j.imported(1, [1; 4], vec![memory], Vec::new(), resource);
+            j.created(2, [2; 4], vec![image], Vec::new());
+            j.mutated(3, [3; 4], vec![image], vec![memory]);
+            j.created(4, [4; 4], vec![view], vec![image]);
+            j.undid(5, [5; 4], vec![memory], Vec::new());
+            j
+        };
+        let there = journal(ResourceHandle::new(7).unwrap());
+        let all: [&[u8]; 5] = [&[1; 4], &[2; 4], &[3; 4], &[4; 4], &[5; 4]];
+        assert_eq!(wires(&there, &[view]), all);
+        let mut gone = journal(GONE);
+        let rest: [&[u8]; 2] = [&[2; 4], &[4; 4]];
+        assert_eq!(wires(&gone, &[view]), rest);
+        // Memory the guest still holds is asked for, and its loss told: that is a real one.
+        assert_eq!(wires(&gone, &[memory, image]).len(), 4);
+        gone.compact(&Some_(vec![view]));
+        assert_eq!(wires(&gone, &[view]), rest);
     }
 
     /// The memory a bind names is a reference, so its allocate is dragged in rather than being

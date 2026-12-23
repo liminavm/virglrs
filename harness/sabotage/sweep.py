@@ -6253,7 +6253,7 @@ SABOTAGES = [
     (
         'a destroyed buffer comes back without its memory',
         'src/venus/journal.rs',
-        '.chain(binds.get(r).into_iter().flatten())',
+        '.chain(binds.get(r).into_iter().flatten().filter(|i| can_bind(i)))',
         '',
         'what_a_kept_entry_names_comes_back_with_its_memory_bound',
     ),
@@ -6396,6 +6396,41 @@ SABOTAGES = [
         '    if desc.num_slice_groups_minus1 > 0 {',
         '    if false {',
         'a_slice_header_past_its_limits_is_refused',
+    ),
+    (
+        'a bind to memory whose resource is gone is exported',
+        'src/venus/journal.rs',
+        '.filter(|i| can_bind(i))',
+        '',
+        'memory_whose_resource_is_gone_is_not_asked_for_again',
+    ),
+    (
+        'an import is journaled as any allocation is',
+        'src/venus/context.rs',
+        'self.note = import.map(Note::Imported);',
+        'let _ = import;',
+        'an_import_is_journaled_with_the_resource_it_names',
+    ),
+    (
+        'one context may have every thread',
+        'src/threads.rs',
+        'most: EACH.min(self.most)',
+        'most: self.most',
+        'one_context_cannot_have_them_all',
+    ),
+    (
+        "a context's threads are not counted for everyone",
+        'src/threads.rs',
+        'self.whole.as_ref().map(|w| w.place())',
+        'self.whole.as_ref().filter(|_| false).map(|w| w.place())',
+        'one_context_cannot_have_them_all',
+    ),
+    (
+        'a capture that lost a target is rebuilt with a hole',
+        'src/vrend/journal.rs',
+        'if targets.iter().flatten().any(|t| !(self.object)(*t)) {',
+        'if false {',
+        'a_capture_that_lost_a_target_is_exported_as_none',
     ),
 ]
 

@@ -302,8 +302,8 @@ impl Vkr {
         assert!(!self.contexts.contains_key(&id), "{id:?} already had a venus context");
         let key = ContextKey { id, generation: self.generations };
         self.generations += 1;
-        let fences = RingQueues::new(id, self.retire.clone(), self.budget.threads().clone());
         let mut context = Context::new(key, &self.budget, name);
+        let fences = RingQueues::new(id, self.retire.clone(), context.threads().clone());
         // The one place a context's driver is given real fence queues. Without them every ring
         // fence retires the moment it is asked for, saying work is done that has only been
         // submitted.
@@ -436,7 +436,7 @@ impl Vkr {
         }
         let fatal = ctx.fatal_flag();
         let wait_ring = ctx.wait_ring();
-        let threads = self.budget.threads().clone();
+        let threads = ctx.threads().clone();
         ctx.start_idle_rings(|ring_id, ring: Ring| {
             let dispatch = RingDispatch {
                 ctx: Weak::clone(&weak),
@@ -560,9 +560,7 @@ impl Vkr {
 
     /// One context's journal, for the VMM to store beside its own.
     pub fn journal_export(&self, ctx: VenusCtx) -> Option<Vec<u8>> {
-        let ctx = self.contexts.get(&ctx.id())?;
-        let ctx = ctx.lock().expect("a context lock is never poisoned");
-        ctx.journal_export()
+        self.on_context(ctx.id(), |ctx, _, _, resources| ctx.journal_export(resources)).ok()?
     }
 
     /// How many of a context's exported allocations a share is still held of.
