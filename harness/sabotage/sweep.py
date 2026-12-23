@@ -6250,6 +6250,13 @@ SABOTAGES = [
         '',
         'a_poisoned_context_tells_the_guest_on_every_ring',
     ),
+    (
+        'a destroyed buffer comes back without its memory',
+        'src/venus/journal.rs',
+        '.chain(binds.get(r).into_iter().flatten())',
+        '',
+        'what_a_kept_entry_names_comes_back_with_its_memory_bound',
+    ),
 ]
 
 # Not here, and deliberately: "the ring loop never calls `wait_ring.changed()` after advancing the

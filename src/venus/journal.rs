@@ -581,15 +581,23 @@ impl Journal {
             }
         }
 
-        // Which entry created a given key, so a reference can be resolved to the command that
-        // would rebuild it. Only a `Created` ever answers, and a recording is never one.
+        // Which entries make a given key what it was, so a reference can be resolved to the
+        // commands that would rebuild it: the one that created it, and the binds that gave it
+        // memory. A buffer or an image made again without its bind is one the driver was never
+        // asked to serve, and what named it would read through memory that is not there. A
+        // recording is never either.
         let mut creator: BTreeMap<ObjectKey, usize> = BTreeMap::new();
+        let mut binds: BTreeMap<ObjectKey, Vec<usize>> = BTreeMap::new();
         for (i, it) in all.iter().enumerate() {
-            if let Item::Kept(e) = it
-                && let About::Created(keys) = &e.about
-            {
-                for k in keys {
-                    creator.insert(*k, i);
+            if let Item::Kept(e) = it {
+                match &e.about {
+                    About::Created(keys) => creator.extend(keys.iter().map(|k| (*k, i))),
+                    About::Mutated(keys) => {
+                        for k in keys {
+                            binds.entry(*k).or_default().push(i);
+                        }
+                    }
+                    About::Undoes(_) | About::Ring(_) | About::Context => {}
                 }
             }
         }
@@ -636,10 +644,10 @@ impl Journal {
                 },
             };
             for r in it.refs().iter().chain(subject) {
-                if let Some(&c) = creator.get(r)
-                    && keep.insert(c)
-                {
-                    queue.push(c);
+                for &c in creator.get(r).into_iter().chain(binds.get(r).into_iter().flatten()) {
+                    if keep.insert(c) {
+                        queue.push(c);
+                    }
                 }
             }
         }
@@ -1149,6 +1157,26 @@ mod tests {
         assert_eq!(j.len(), 4);
         j.compact(&Some_(vec![k[0]]));
         assert_eq!(j.len(), 2);
+    }
+
+    /// A buffer the guest is done with comes back bound, for whatever still names it: a copy left
+    /// recorded in a command buffer, or a live object made from it.
+    #[test]
+    fn what_a_kept_entry_names_comes_back_with_its_memory_bound() {
+        let k = keys(3);
+        let (memory, staging, buffer) = (k[0], k[1], k[2]);
+        let mut j = Journal::new();
+        j.created(1, &[1; 4], vec![memory], Vec::new());
+        j.created(2, &[2; 4], vec![staging], Vec::new());
+        j.mutated(3, &[3; 4], vec![staging], vec![memory]);
+        j.recorded(4, &[4; 4], buffer, Recording::Resets, Vec::new());
+        j.recorded(5, &[5; 4], buffer, Recording::Adds, vec![staging]);
+        j.undid(6, &[6; 4], vec![memory], Vec::new());
+        let all: [&[u8]; 6] = [&[1; 4], &[2; 4], &[3; 4], &[4; 4], &[5; 4], &[6; 4]];
+        assert_eq!(wires(&j, &[buffer]), all);
+        j.compact(&Some_(vec![buffer]));
+        assert_eq!(wires(&j, &[buffer]), all, "and a compaction keeps what an export would");
+        assert!(wires(&j, &[]).is_empty(), "with nothing naming it, none of it is wanted");
     }
 
     /// The memory a bind names is a reference, so its allocate is dragged in rather than being
