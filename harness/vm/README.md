@@ -483,3 +483,12 @@ Two host prefixes, because reproducing them here would mean vendoring two more f
 
 It also seeds itself from limina's built `Limina.app` and its disk images. `LIMINA_ROOT` overrides
 where it looks. Settling these is part of the P6 reconcile in `docs/design.md`.
+
+## A recording belongs to the macOS it was made on
+
+A venus guest sizes its allocations from what the host answers, and a replay sends the sizes the
+recording has. macOS 27 asks 8 KiB more for a 256 KiB image than macOS 26 did, so the venus corpora,
+recorded on 26, stop on 27 at a bind that reaches past the end of its memory, and every score is
+short from there. That is the renderer being right. Until they are recorded again, compare two
+builds of the renderer: give both the same room in `vkAllocateMemory` (an eighth more, and 64 KiB)
+and diff their scores against each other, not against `fixtures/`.

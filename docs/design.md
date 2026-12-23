@@ -4,15 +4,13 @@ The host renderer is the last large C dependency limina owns, and it is where ou
 crashes live. This plan takes it to Rust in one multi-session pass, with no
 requirement that intermediate states boot, and no obligation to older users.
 
-The destination — **virglrs** — is a Rust `cdylib` that exports the same C ABI as
-`libvirglrenderer.1.dylib` and installs the same `virglrenderer.pc` layout, so it is
-swapped in by pointing `VIRGL_PREFIX` at it. libkrun, rutabaga, `build-app.sh` and
-`check-virgl-link.sh` are untouched by the rewrite. Deleting the FFI in favour of a
-native crate is a follow-up, after the Rust renderer is the only implementation.
+**virglrs** is a Rust crate that limina's libkrun compiles in and calls directly. It also
+builds as a `cdylib` with the C ABI and the `virglrenderer.pc` layout of
+`libvirglrenderer.1.dylib`, which is how the harness drives it beside the C and how
+QEMU loads it.
 
 The work is contained in this repository — plan, harness and the Rust tree — and
-reconciled with limina (vendoring, manifest pin, `build-virglrenderer.sh`) once it
-has something to vendor. This repository is a **hard fork**: nothing here needs to
+limina vendors it at the revision its manifest pins. This repository is a **hard fork**: nothing here needs to
 keep the C implementation viable past the switch, and the C tree's only remaining job
 is to be the reference the harness records goldens from.
 
@@ -71,10 +69,12 @@ query's work is finished on the submitting thread when the fence is taken.
 
 Not compiled today, or not needed once the C fork is gone:
 
-- GLX winsys, GBM/minigbm, `mman_win32`, `vtest/`, `perf-testing/`, the Linux
+- GLX winsys, minigbm, `mman_win32`, `vtest/`, `perf-testing/`, the C of the Linux
   `virgl_video.c` libva backend.
 
-`src/drm/` native contexts are ported, not deleted, on Linux only: see `docs/native-context.md`.
+On Linux only, `src/drm/` native contexts are ported (see `docs/native-context.md`), buffers for
+scanout come from GBM (`src/gbm.rs`), and video is decoded through VA-API (`src/vaapi.rs`).
+
 - **The process-mode render server.** In thread mode, `proxy/` + `server/` (5k
   lines) marshal commands over a socketpair between threads of the same process for
   no reason but upstream's fork model. Rust accepts `RENDER_SERVER` at the ABI and
@@ -496,11 +496,10 @@ buildable throughout as the A-side reference.
     is vrend.
   - *Facts keyed by host handle are a second container.* `Driver::images` and
     `Driver::query_pools` each hold facts the object table already vouches for, keyed by
-    a handle the driver may recycle, dropped at two destroy sites with a per-kind match
-    in `empty_device` that a third recorded kind must extend. Safe today by discipline:
-    every recorded object enters through its create and leaves through the table. The
-    structural shape is one `records` map keyed by `HostHandle`, removed by
-    `destroy_object` and by every doomed handle at teardown with no type match.
+    a handle the driver may recycle, and dropped by `Driver::forget`, which every destroy
+    and every teardown goes through. It matches on the kind, so a new recorded kind must be
+    added there. The structural shape is one `records` map keyed by `HostHandle`, which
+    would need no match.
   - *A handler's refusal is still a second channel.* `vn_dispatch_command` returns one
     `Dispatched` verdict, and `Handlers::reject` beside it is what the handler could not
     say through it. The shape is `Dispatched::Refused(why)`, with the generator asking
@@ -574,10 +573,7 @@ buildable throughout as the A-side reference.
   carried: refusing `glCopyImageSubData` between two `B8G8R8X8` textures when one is an
   EGL image is a Mesa dmabuf quirk (a `GL_RGB8` import) the C's own macOS path says does
   not apply to an IOSurface, and the `LIMINA_VREND_*IOSURFACE*` environment switches are
-  debugging aids with no reader here. Not served yet, each counted and named in the log
-  when a stream asks: advanced blend equations, a layered image bound as a subset of its
-  levels or layers, the C's bridge of UBO 0 into the constant array, the resource-copy
-  fallback through guest memory, video. The shader blitter is in, both paths: a blit whose ends disagree
+  debugging aids with no reader here. The shader blitter is in, both paths: a blit whose ends disagree
   about their swizzle, that swaps red and blue for an IOSurface-backed end, or that has
   to convert a colourspace by hand, runs as a textured quad in the blitter's own shared
   GL context, and `blit.score` pins five such blits against the C. A blit whose two ends
@@ -721,8 +717,8 @@ buildable throughout as the A-side reference.
   C sends them uninitialised, which only Mesa's driver tolerates, because Mesa parses the slices
   itself. This backend serves any driver, so `video/h264_slice.rs` reads each slice header and
   builds that slice's final reference lists (8.2.4: initialised from the descriptor's DPB, then
-  modified) to fill them. Frame pictures only: field pictures and field-capable streams are
-  refused, as they are on VideoToolbox. HEVC is the same in `video/h265_slice.rs`, with one
+  modified) to fill them, for field pictures as for frames. VideoToolbox refuses field pictures
+  and field-capable streams. HEVC is the same in `video/h265_slice.rs`, with one
   difference that matters: the descriptor already holds the resolved reference picture set, so
   the short-term set in a slice header is skipped by the length the descriptor gives, and the
   limits that VideoToolbox's rebuilt parameter sets impose (sets declared in the SPS, custom
@@ -952,22 +948,44 @@ to have it, each because reproducing the C would mean reproducing a defect.
   before it drew; and synoik, which has no video stack, was not booted. **A real workload that
   prints the refusal reopens this**, and what it asks for is the C's conversion.
 
+The rest are recorded where they are made, and listed here so that a comparison with the C can
+tell a choice from a fault in the port:
+
+- Three of the shaders on GLES, where the C's output is wrong: a read-write image is two
+  declarations, a fragment output to an integer target is an integer, and the rasterizer's fixed
+  point size is written. `harness/README.md`, on `vrend-shaders-piglit.txt`.
+- A guest is offered GLSL 330 on a GLES 3.1 host, where the C says 310: `src/vrend/caps.rs`.
+- A sampler operand's swizzle is applied to the texel it returns. The C applies it to the sampler,
+  which no compiler takes: `src/vrend/shader/glsl/tex.rs`.
+- An indexed draw with no index buffer, or past the end of one, is refused. The C logs it and
+  reports success: `src/vrend/context/draw.rs`.
+- Creating a video buffer under a live handle replaces it. The C keeps the old one:
+  `src/vrend/video/mod.rs`.
+- Any VA-API driver is taken, not Mesa's alone: `src/vaapi.rs`.
+- The C ABI refuses callbacks older than version 3: `src/ffi.rs`.
+- A transport wait inside an executed venus stream is refused, and why is said above, with
+  the other rules of nested streams.
+- Two of the C's EGL-image rules are not carried: the P3 section, above.
+- A thread the guest asks for past a limit is refused, where the C starts them without one:
+  `src/threads.rs`.
+- Every ring of a poisoned venus context is told, where the C tells the one that failed:
+  `src/venus/poison.rs`.
+- Two fences of native contexts: `docs/native-context.md`.
+- venus checks what a command says against what its objects were made with, and poisons the context
+  over a command the driver would have run out of bounds on: the `Validate` implementations in
+  `src/venus/driver.rs`. The C passes them on.
+
 ## Owed, and waiting on work
 
 These are not decisions. Each is settled in shape and unwritten in code, and each is here so that
 it survives the session it was found in.
 
-- **The proc table resolves a promoted command only by its core name.** `render_proc_table` in
-  `venus-gen/rustgen.py` emits one `get(c"vkFoo")` per command, so on a device older than the
-  version that promoted it, a command the device exposes only as `vkFooKHR` or `vkFooEXT` loads
-  as null and every `try_` accessor refuses it. The C picks the alias by version and extension
-  (`vn_util_init_device_proc_table`). KosmicKrisp and anv report 1.4, so no host here reaches it;
-  a strictly conforming 1.3 driver would. The fix is in the generator: fall back through the
-  command's vk.xml aliases when the core name answers null.
+- **A guest is told its context is dead and nothing else.** Every ring of a poisoned context
+  carries the fatal bit, and what the guest's driver does then is its own: Mesa's venus aborts the
+  process, or waits for a ring that will not move. The C is no better; a guest that could stand a
+  new context up in place of the dead one needs something added to the protocol.
 
-- **The libkrun opaque-journal branch is parked and ready.** `limina-p5-opaque-journal` merges into
-  `third_party/libkrun`'s `limina` branch with a `third_party/manifest.toml` bump. Nothing blocks
-  it now.
+- **Native contexts**: what they owe is listed under *Open* in `docs/native-context.md`.
 
 - **In-crate checkers for what the harness cannot see.** The harness drives only the public ABI,
   so it cannot state a property of an internal type. Five tools can, each covering a different
@@ -1067,16 +1085,15 @@ it survives the session it was found in.
 
 ## Consequences to accept
 
-- **A classic object can outlive the resource it names, and a snapshot loses it.** Two guest
+- **A classic object can outlive the resource it names, and a snapshot leaves it out.** Two guest
   processes sharing a buffer reach this — a compositor's sampler view over a window surface the
   client then destroys — and neither renderer keeps the resource alive for it, because a context
   attachment is not a reference here or in the C. The object survives as a handle that resolves to
   nothing, which costs nothing: binding it faults on the resource lookup and poisons the guest's
-  own context, which is what binding an object over a destroyed resource is owed. What it does
-  cost is the rebuild, which cannot replay a create over a resource that is gone, so the entry is
-  dropped and named. The fix that would avoid this is destroying objects at their resource's
-  destroy — a purge at a destroy site, the shape this tree does not add — so the drop stands and
-  the harness pins which drops a corpus makes.
+  own context, which is what binding an object over a destroyed resource is owed. No rebuild can
+  replay a create over a resource that is gone, so the export leaves out the create and everything
+  that names the object (`vrend/context.rs`, `Objects::rebuilt`). An export must hold nothing its
+  rebuild cannot run: libkrun refuses the whole restore over one entry that is dropped.
 
 - **Upstream gets the fixes made up to the switch, and nothing after.** The delta
   this fork carries against upstream virglrenderer is still worth contributing, and

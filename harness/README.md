@@ -73,20 +73,16 @@ no hypervisor. This is the layer the rewrite is actually tested by, because it r
   kind, sub-context, size and leading dwords, which is where the object handle and the resource it
   names live, and the contents account beside it — and `--rebuild-expect F` requires that exact
   report. A corpus with no pin must lose nothing and must restore every resource's contents
-  unchanged, which is where every corpus but `vrend-webgl` and `sampled` stands. The pin is a
+  unchanged. The pin is a
   subsequence check, not a licence: a rebuild may lose an entry, never invent or reorder one, and
   a rebuilt journal carrying an entry the source does not have fails whatever is pinned.
 
-  What earns a pin is a drop the guest caused. A guest that destroys a resource under an object of
-  its own leaves a create no rebuild can replay, and the object is already unusable — binding it
-  faults on the resource lookup whether or not a rebuild ever happened — so dropping it changes
-  nothing the guest can observe. Two guest processes sharing a buffer reach that and one cannot,
-  which is why the browser corpus is the only pinned one.
+  A create over a resource the guest has destroyed cannot be replayed, and the export leaves it
+  out, with everything that names the object it made. So no corpus should drop an entry: a drop is
+  a fault in the export, and a VMM refuses the whole restore over one.
 
   The synthetic corpora score a resource by unref'ing it, so they retire their surfaces and
-  sampler views first. That is not the gate being appeased: within one process a view holds a
-  reference to the resource it names, so a guest cannot free one underneath it, and a corpus that
-  did would be scoring a world no single-process guest reaches.
+  sampler views first, and what is rebuilt is all they made.
 - `vrend-trace-decode.py` — decodes the same dump format for human inspection.
 - `corpus.py` — the synthetic-corpus writer: the trace container and the virgl commands, shared
   by the `make-*-corpus.py` scripts.
@@ -457,21 +453,21 @@ no hypervisor. This is the layer the rewrite is actually tested by, because it r
   the compositor. The page must not ask for MSAA; `../vm/README.md` says why, and it is not a
   renderer problem.
 
-  **It is the one corpus whose rebuild loses entries, so it is the one with a journal pin.**
-  Replay it as
+  **Its rebuild is pinned too**, because two guest processes share its buffers. Replay it as
 
   ```sh
   ./vrend-replay.sh ../vm/captures/vrend-webgl.bin --renderer rs --ctx 2,9 \
       --expect fixtures/vrend-webgl.score --rebuild-expect fixtures/vrend-webgl.rebuild
   ```
 
-  `sampled` has a rebuild pin too; replay it as
+  `sampled` and `teardown` have a rebuild pin as well; replay `sampled` as
   `./vrend-replay.sh ../vm/captures/sampled.bin --renderer rs --expect fixtures/sampled.score
   --rebuild-expect fixtures/sampled.rebuild`.
 
-  The five entries in that pin are sampler views ctx 2 holds over window buffers ctx 9 destroys —
-  the compositor and the browser are two guest processes, and one's unref does not consult the
-  other's views. Run it at the default single context and the score is still bit-identical but
+  Ctx 2 ends the recording with five sampler views over window buffers that ctx 9 has destroyed: the
+  compositor's views are not asked when the browser lets a buffer go. The export leaves them out, so
+  every pin reads as many entries out as in, and one that does not is a restore that would be
+  refused. Run it at the default single context and the score is still bit-identical but
   the rebuild is green on a world where the browser never ran, which is not the world the corpus
   is about.
 
@@ -737,8 +733,8 @@ no hypervisor. This is the layer the rewrite is actually tested by, because it r
   samples level 1 alone. Two identical draws with nothing between them have one correct answer,
   so the C is the wrong golden here; reproducing its bug to keep a fixture green is not a trade
   worth making, and a permanently red line is a gate nobody reads. The deviation is in
-  `docs/design.md`; every other line of this fixture, and every other fixture in the tree, is
-  still pinned from the C. **A bulk re-record overwrites both lines with the C's answer**, and
+  `docs/design.md`; every other line of this fixture is still pinned from the C, as is every other
+  score. **A bulk re-record overwrites both lines with the C's answer**, and
   they are two lines in a fixture nobody rereads, so restore them deliberately afterwards -- the
   values to restore are the ones `res=52` and `res=72` carry, because the whole point is that the
   two reads agree.
@@ -1595,9 +1591,8 @@ byte-identical. Guest ids and not host handles is the whole trick; the legs mint
 for the same object, so a handle trace differs on every line and answers nothing.
 
 It is a bounded negative result, and the bounds are the point. No corpus we hold uses
-`vkCmdPushDescriptorSet` (zero occurrences on all six) or descriptor copies, and virglrs implements
-no push-descriptor command at all — so a guest that pushes descriptors is unmeasured here, and
-diverges. `vkUpdateDescriptorSetWithTemplate` needs no coverage: the C dispatches it to NULL, which
+`vkCmdPushDescriptorSet` (zero occurrences on all six) or descriptor copies, so a guest that pushes
+descriptors, which virglrs serves, is unmeasured here. `vkUpdateDescriptorSetWithTemplate` needs no coverage: the C dispatches it to NULL, which
 means the guest expands templates before encoding and the plain path is the only path.
 
 **Nothing here scores venus for cost, so a renderer can get quadratically slower and stay green.**

@@ -3,13 +3,13 @@
 
 //! virglrs -- the Rust virglrenderer.
 //!
-//! The plan is `docs/design.md`; the test floor is `harness/README.md`. This crate builds a
-//! `cdylib` exporting the same C ABI as `libvirglrenderer.1.dylib`, so it is swapped in by pointing
-//! `VIRGL_PREFIX` at its prefix.
+//! The design is `docs/design.md`; the test floor is `harness/README.md`. limina's libkrun compiles
+//! the crate in and calls [`renderer::Renderer`]. It also builds as a `cdylib` with the C ABI of
+//! `libvirglrenderer.1.dylib` (`ffi.rs`), which the harness drives beside the C and QEMU loads.
 //!
-//! What is real here: the ABI types, the resource table, the context table, fence tracking and
-//! asynchronous fence retirement. What is not: both renderers. Every entry point belonging to a
-//! later phase returns `-ENOTSUP` rather than a plausible success -- see `ffi::todo_phase`.
+//! It serves both of the C's renderers: venus, Vulkan passed through to the host's driver
+//! ([`venus`]), and vrend, a guest's GL run on the host's ([`vrend`]), with video decoding. On Linux
+//! it also serves native contexts ([`drm`]).
 //!
 //! `unsafe` lives in the modules `CLAUDE.md` names and nowhere else, and the build says so: it is
 //! denied here and allowed only at those modules' declarations. A module that starts needing it is

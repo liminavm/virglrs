@@ -473,7 +473,7 @@ pub extern "C" fn virgl_renderer_init(
     }
     eprintln!(
         "[virglrs] init flags={flags:#x} cb v{version} -- {}, GL {}{}",
-        crate::renderer::unsupported_renderers(&config),
+        crate::renderer::asked_for(&config),
         if contexts.is_some() { "minted by the VMM" } else { "of our own" },
         if forced { ", video by VIRGLRS_VIDEO" } else { "" },
     );

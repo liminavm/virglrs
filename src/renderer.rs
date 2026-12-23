@@ -2839,20 +2839,13 @@ fn trace_blank_readback(
     }
 }
 
-/// What this build cannot do for the configuration it was given, in one phrase for the startup
-/// log.
-///
-/// venus decodes and dispatches everything but serves only part of it -- `dump_state` prints
-/// which part -- and vrend does not exist at all. Saying which is which is the difference between
-/// a log line that explains a failure and one that misleads about it.
-pub fn unsupported_renderers(config: &Config) -> &'static str {
+/// Which renderers a configuration asked for, for the startup log.
+pub fn asked_for(config: &Config) -> &'static str {
     match (config.venus, config.vrend) {
-        (true, true) => {
-            "venus serves only part of the protocol; vrend serves resources and transfers"
-        }
-        (true, false) => "venus serves only part of the protocol",
-        (false, true) => "vrend serves resources and transfers",
-        (false, false) => "no renderer asked for",
+        (true, true) => "venus and vrend",
+        (true, false) => "venus",
+        (false, true) => "vrend",
+        (false, false) => "no renderer",
     }
 }
 

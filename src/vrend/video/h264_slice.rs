@@ -11,8 +11,7 @@
 //! parameters. A driver that follows the spec reads them, so they are rebuilt here from the slice
 //! headers the guest also sent and from the descriptor's DPB.
 //!
-//! Frame pictures only. A field picture builds its lists from fields of alternating parity
-//! (8.2.4.2.5), which is not written, and is refused by name rather than decoded as a frame.
+//! A field picture builds its lists from fields of alternating parity (8.2.4.2.5).
 
 use std::fmt;
 
