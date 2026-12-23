@@ -122,6 +122,8 @@ it. Fix the template.
 
 ## Working here
 
+- `REVIEW.md` holds the design review's setup and the risky patterns; deliberate differences from the
+  C are in `docs/design.md`. Read it before a change to fences, shared storage or the journal.
 - `scripts/vendor.sh` before the first build: without `third_party/virglrenderer` the crate does
   not compile, and `build.rs` says so by name.
 - Every behaviour fix carries a harness case that would have caught it (`harness/README.md`).
