@@ -35,7 +35,8 @@ const HEADER: usize = 24;
 pub struct Account {
     /// Levels captured, or put back.
     pub entries: u32,
-    /// Levels a readback or an upload refused. Content this snapshot does not carry.
+    /// Levels a readback or an upload refused, and resources no readback could be asked of.
+    /// Content this snapshot does not carry.
     pub skipped: u32,
     /// Resources left out on purpose: a multisample render target the compositor regenerates, a
     /// resource whose only storage is the guest's pages and is already in the VMM's RAM dump.
@@ -122,9 +123,10 @@ impl Capture {
         }
     }
 
-    /// A level that could not be read back. Counted, never written as zeros: bytes nobody
-    /// produced would restore over content the guest may still have.
-    fn skipped(&mut self) {
+    /// A level that could not be read back, or a resource that could not be read at all. Counted,
+    /// never written as zeros: bytes nobody produced would restore over content the guest may
+    /// still have.
+    pub fn skipped(&mut self) {
         self.account.skipped += 1;
     }
 

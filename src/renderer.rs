@@ -816,6 +816,16 @@ pub struct Renderer {
     fences: Retirement,
 }
 
+/// What a capture of a classic context's contents does with one resource.
+enum ContentPlan {
+    /// Read these levels, and how many bytes each needs.
+    Levels(Vec<(u32, Box3, usize)>),
+    /// Left out on purpose: nothing is lost by it.
+    Excluded,
+    /// It holds something only this renderer has, and there is no way to read it out.
+    Unreadable,
+}
+
 impl Renderer {
     /// Bring up the renderers the config asks for. vrend needs a GL context on the calling
     /// thread, and a host that cannot give it one is a host this renderer cannot serve the
@@ -1905,12 +1915,25 @@ impl Renderer {
             .collect();
 
         let plans: Vec<_> = handles.into_iter().map(|h| (h, self.content_plan(h))).collect();
-        let sizes = || plans.iter().flat_map(|(_, p)| p).flatten().map(|(_, _, size)| size);
-        let mut capture = content::Capture::sized(sizes().count(), sizes().sum());
+        let sizes = || {
+            plans.iter().flat_map(|(_, p)| match p {
+                ContentPlan::Levels(levels) => levels.as_slice(),
+                ContentPlan::Excluded | ContentPlan::Unreadable => &[],
+            })
+        };
+        let bytes = sizes().map(|(_, _, size)| size).sum();
+        let mut capture = content::Capture::sized(sizes().count(), bytes);
         for (handle, plan) in plans {
-            let Some(plan) = plan else {
-                capture.excluded();
-                continue;
+            let plan = match plan {
+                ContentPlan::Levels(levels) => levels,
+                ContentPlan::Excluded => {
+                    capture.excluded();
+                    continue;
+                }
+                ContentPlan::Unreadable => {
+                    capture.skipped();
+                    continue;
+                }
             };
             let own = self.with_resource(handle, |r| r.iov.clone()).unwrap_or_default();
             let own = Iov::new(&own);
@@ -1937,13 +1960,24 @@ impl Renderer {
             }
         }
         let account = capture.account();
+        // Said here, for a caller that has nowhere to put a loss that is not the whole context's.
+        // A healthy capture leaves a few resources out on purpose and says nothing.
+        if account.skipped > 0 {
+            eprintln!(
+                "[virglrs] classic content ctx {ctx}: {} entries, {} SKIPPED, {} excluded -- what \
+                 was skipped has no content in this snapshot",
+                account.entries, account.skipped, account.excluded
+            );
+        }
         Some((capture.into_bytes(), account))
     }
 
-    /// Which levels of a resource a capture reads, and how many bytes each needs. `None` for a
-    /// resource deliberately left out.
-    fn content_plan(&mut self, handle: ResourceHandle) -> Option<Vec<(u32, Box3, usize)>> {
-        let res = self.vrend.as_mut()?.resource(handle)?;
+    /// What a capture does with a resource.
+    fn content_plan(&mut self, handle: ResourceHandle) -> ContentPlan {
+        // One classic never made has no content of classic's.
+        let Some(res) = self.vrend.as_mut().and_then(|v| v.resource(handle)) else {
+            return ContentPlan::Excluded;
+        };
         // A multisample surface cannot be read back at all, and is a render target the compositor
         // draws again anyway. A resource whose only storage is the guest's pages holds nothing
         // this renderer could restore -- the VMM's RAM dump carries those bytes.
@@ -1953,7 +1987,7 @@ impl Renderer {
         // -- `alloc_buffer` sets `GL_MAP_READ_BIT` whenever it sets any storage flag at all -- so
         // porting the exclusion would carry a rule that guards nothing.
         if res.args.nr_samples > 0 || matches!(res.storage, vrend::resource::Storage::Guest) {
-            return None;
+            return ContentPlan::Excluded;
         }
         let last = if res.args.target == crate::vrend::pipe::TextureTarget::Buffer {
             0
@@ -1965,7 +1999,9 @@ impl Renderer {
             let region = transfer::level_region(res, level);
             // A format this tree cannot describe is a resource sized by guessing, which is worse
             // than one left out.
-            let size = transfer::level_span(res, level)?;
+            let Some(size) = transfer::level_span(res, level) else {
+                return ContentPlan::Unreadable;
+            };
             // The blob's header field is a dword, so a level that does not fit one cannot be
             // written down. Refused rather than truncated: a length that wrapped would name a
             // fraction of the bytes that follow it and every entry after would parse as garbage.
@@ -1973,11 +2009,11 @@ impl Renderer {
                 .map_err(|_| ())
                 .and_then(|n| if n > u32::MAX as usize { Err(()) } else { Ok(n) })
             else {
-                return None;
+                return ContentPlan::Unreadable;
             };
             plan.push((level, region, size));
         }
-        Some(plan)
+        ContentPlan::Levels(plan)
     }
 
     /// Put a captured blob back into a classic context, after its journal has rebuilt the world
@@ -2024,6 +2060,15 @@ impl Renderer {
                 Ok(()) => account.entries += 1,
                 Err(_) => account.skipped += 1,
             }
+        }
+        // A dropped entry is a resource that died around the snapshot. A skipped one is a loss:
+        // the resource is there and its bytes did not go in.
+        if account.skipped > 0 || account.dropped > 0 {
+            eprintln!(
+                "[virglrs] classic content ctx {ctx}: {} restored, {} refused, {} named no \
+                 resource this context can reach",
+                account.entries, account.skipped, account.dropped
+            );
         }
         Ok(account)
     }

@@ -2519,20 +2519,9 @@ pub extern "C" fn virgl_renderer_limina_classic_content_export(
         return EINVAL;
     };
     with(EINVAL, |r| {
-        let Some((bytes, account)) = r.vrend_content_export(ctx) else {
+        let Some((bytes, _)) = r.vrend_content_export(ctx) else {
             return ENOENT;
         };
-        // The loss, at the boundary that has nowhere else to put it: the ABI answers with one
-        // integer, so a level this capture could not read is invisible to the caller and the log
-        // line is the only account there is. A healthy capture excludes a few resources on
-        // purpose and says nothing.
-        if account.skipped > 0 {
-            eprintln!(
-                "[virglrs] classic content ctx {ctx}: {} entries, {} SKIPPED, {} excluded -- the \
-                 skipped levels have no content in this snapshot",
-                account.entries, account.skipped, account.excluded
-            );
-        }
         match malloc_bytes(&bytes) {
             // SAFETY: both checked non-null above; the VMM's contract is that they are writable,
             // and the buffer becomes its to `free`.
@@ -2561,19 +2550,7 @@ pub extern "C" fn virgl_renderer_limina_classic_content_restore(
     };
     with_bytes(buf.cast_mut(), len, |blob| {
         with(EINVAL, |r| match r.vrend_content_restore(ctx, blob) {
-            Ok(account) => {
-                // A dropped entry is the journal's own drop seen from here -- a resource that
-                // died around the snapshot -- and is not a failure. A skipped one is: the
-                // resource is there and its bytes did not go in.
-                if account.skipped > 0 || account.dropped > 0 {
-                    eprintln!(
-                        "[virglrs] classic content ctx {ctx}: {} restored, {} refused, {} named \
-                         no resource this context can reach",
-                        account.entries, account.skipped, account.dropped
-                    );
-                }
-                0
-            }
+            Ok(_) => 0,
             Err(e) => errno(e),
         })
     })
