@@ -31,10 +31,15 @@
 //! creates of everything it named, alive or not. The C reaches the same place by pinning at
 //! create time and unpinning at destroy; taking the closure once, at export, needs no protocol and
 //! cannot leak a pin.
+//!
+//! **And what a later command replaces is dropped when it is replaced**: a buffer's recording at the
+//! next begin, a ring's reply window at the next set, a descriptor update once nothing in any set is
+//! what it wrote. Those have no object whose end would end them, and a guest sends them every frame.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::objects::ObjectKey;
+use super::updates::{Update, Updates};
 use crate::ids::RingId;
 
 /// Where a command sat in the stream. The VMM fences its own rebuilding against these.
@@ -107,8 +112,8 @@ pub enum Owner {
 }
 
 #[derive(Clone, Debug)]
-struct Entry {
-    seq: Seq,
+pub(super) struct Entry {
+    pub(super) seq: Seq,
     cmd_type: u32,
     /// The ring this must replay *on*, or `None` for the context's own decoder. The one
     /// classification the wire format still carries, because it is the only one replay acts on.
@@ -119,6 +124,15 @@ struct Entry {
     /// Objects the command named but does not own. Only creates need dragging in, so this holds
     /// the referenced keys and the export resolves them against the creates it knows.
     refs: Vec<ObjectKey>,
+}
+
+#[cfg(test)]
+impl Entry {
+    /// An entry that says nothing but where it is.
+    pub(super) fn for_test(seq: Seq) -> Entry {
+        let (wire, refs) = (Vec::new(), Vec::new());
+        Entry { seq, cmd_type: 0, ring_key: None, wire, about: About::Mutated(Vec::new()), refs }
+    }
 }
 
 /// One command of a command buffer's recording.
@@ -188,6 +202,8 @@ struct Out<'a> {
 /// stays split by what can discard it.
 enum Item<'a> {
     Kept(&'a Entry),
+    /// A descriptor update, kept while some set's contents come from it. See [`super::updates`].
+    Update(&'a Entry),
     /// A recording, and the buffer it is filed under — which is its subject, so it is read from
     /// the map rather than from the command.
     Recording(ObjectKey, &'a Recorded),
@@ -196,14 +212,14 @@ enum Item<'a> {
 impl<'a> Item<'a> {
     fn refs(&self) -> &'a [ObjectKey] {
         match self {
-            Item::Kept(e) => &e.refs,
+            Item::Kept(e) | Item::Update(e) => &e.refs,
             Item::Recording(_, r) => &r.refs,
         }
     }
 
     fn out(&self) -> Out<'a> {
         match self {
-            Item::Kept(e) => {
+            Item::Kept(e) | Item::Update(e) => {
                 Out { seq: e.seq, cmd_type: e.cmd_type, ring_key: e.ring_key, wire: &e.wire }
             }
             Item::Recording(_, r) => {
@@ -244,6 +260,8 @@ pub struct Journal {
     /// the same way it already does for `ring_state` — the merge is `seq`, which everything here
     /// carries and no two share.
     recordings: BTreeMap<ObjectKey, Tape>,
+    /// The descriptor updates, which a later one supersedes descriptor by descriptor.
+    updates: Updates,
     /// How much was worth keeping at the last compaction, and the baseline the next one is due
     /// against. See [`Journal::due`].
     kept: usize,
@@ -347,6 +365,22 @@ impl Journal {
         self.push(cmd_type, None, wire, About::Mutated(keys), refs);
     }
 
+    /// Retain a descriptor update: a command that wrote into sets, kept only while something in
+    /// one of them is what it last wrote. See [`super::updates`].
+    pub fn updated(
+        &mut self,
+        cmd_type: u32,
+        wire: &[u8],
+        sets: Vec<ObjectKey>,
+        refs: Vec<ObjectKey>,
+        update: &Update,
+    ) {
+        let seq = self.seq.advance();
+        let about = About::Mutated(sets);
+        let entry = Entry { seq, cmd_type, ring_key: None, wire: wire.to_vec(), about, refs };
+        self.updates.add(entry, update);
+    }
+
     /// Retain a command that freed objects, against the creates it undoes.
     pub fn undid(
         &mut self,
@@ -421,7 +455,9 @@ pub trait Live {
 impl Journal {
     /// How many commands this journal is holding, wherever they are filed.
     fn len(&self) -> usize {
-        self.entries.len() + self.recordings.values().map(|t| t.commands.len()).sum::<usize>()
+        self.entries.len()
+            + self.updates.len()
+            + self.recordings.values().map(|t| t.commands.len()).sum::<usize>()
     }
 
     /// Is there enough dead weight here to be worth a pass over it?
@@ -475,6 +511,7 @@ impl Journal {
             // it goes on to record by. A dead buffer's key never resolves again, so its tape can go.
             !t.commands.is_empty() || live.holds(*b)
         });
+        self.updates.compact(live);
         self.kept = self.len();
     }
 
@@ -510,6 +547,8 @@ impl Journal {
                     .iter()
                     .flat_map(|(b, t)| t.commands.iter().map(move |r| Item::Recording(*b, r))),
             )
+            // Last, so that the positions `compact` counts are those of the two above.
+            .chain(self.updates.entries().map(Item::Update))
             .collect();
 
         // Which buffers' recordings can still replay. The buffer has to live, and every buffer it
@@ -555,6 +594,7 @@ impl Journal {
             }
         }
 
+        let standing = self.updates.standing(live);
         let mut keep: BTreeSet<usize> = BTreeSet::new();
         let mut queue: Vec<usize> = Vec::new();
         for (i, it) in all.iter().enumerate() {
@@ -563,6 +603,7 @@ impl Journal {
                 // executed still holds what it executed -- read from the key, because that is the
                 // only place the buffer is written down.
                 Item::Recording(b, _) => replayable.contains(b),
+                Item::Update(e) => standing.contains(&e.seq),
                 Item::Kept(e) => match &e.about {
                     About::Created(keys) | About::Mutated(keys) => alive(keys),
                     About::Ring(_) | About::Context => true,
@@ -586,7 +627,7 @@ impl Journal {
             let it = &all[i];
             let subject: &[ObjectKey] = match it {
                 Item::Recording(b, _) => std::slice::from_ref(b),
-                Item::Kept(e) => match &e.about {
+                Item::Kept(e) | Item::Update(e) => match &e.about {
                     About::Created(keys) | About::Mutated(keys) => keys,
                     // A free names only objects that are gone; the creates that would remake them
                     // are exactly the ones it depends on, and they are kept on their own account
@@ -723,6 +764,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Parsed>, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::updates::Run;
     use super::*;
 
     fn r(id: u64) -> RingId {
@@ -1014,6 +1056,99 @@ mod tests {
         // And it goes when nothing it wrote into is left.
         let out = j.retained(&Some_(vec![memory]));
         assert!(!out.iter().any(|e| e.wire == vec![4; 4]), "a bind of nothing describes nothing");
+    }
+
+    fn run(set: ObjectKey, first: u32, len: u32) -> Run {
+        Run { set, binding: 0, first, len }
+    }
+
+    fn wires<'a>(j: &'a Journal, live: &[ObjectKey]) -> Vec<&'a [u8]> {
+        j.retained(&Some_(live.to_vec())).iter().map(|e| e.wire).collect()
+    }
+
+    /// A set rewritten every frame costs what one frame's writes cost, however long it lives: the
+    /// journal holds the updates its contents come from, and neither the ones they replaced nor
+    /// the buffers only those named.
+    #[test]
+    fn a_descriptor_set_rewritten_for_ever_keeps_its_last_writes_only() {
+        let k = keys(3);
+        let (set, was, is) = (k[0], k[1], k[2]);
+        let mut j = Journal::new();
+        j.created(1, &[1; 4], vec![set], Vec::new());
+        j.created(2, &[2; 4], vec![was], Vec::new());
+        j.created(3, &[3; 4], vec![is], Vec::new());
+        for frame in 0..20_000u32 {
+            for slot in 0..2 {
+                let update = Update { writes: vec![run(set, slot, 1)], copies: Vec::new() };
+                j.updated(4, &frame.to_le_bytes(), vec![set], vec![was], &update);
+            }
+        }
+        let update = Update { writes: vec![run(set, 0, 2)], copies: Vec::new() };
+        j.updated(4, &[4; 4], vec![set], vec![is], &update);
+        assert_eq!(j.len(), 4, "with no compaction asked for");
+        assert_eq!(wires(&j, &[set, is]), [&[1u8; 4][..], &[3; 4], &[4; 4]]);
+    }
+
+    /// An update written over in part still describes the rest, on either side.
+    #[test]
+    fn an_update_partly_written_over_is_kept_for_the_rest() {
+        let k = keys(1);
+        let mut j = Journal::new();
+        j.created(1, &[1; 4], vec![k[0]], Vec::new());
+        for (wire, first, len) in [(2u8, 0, 8), (3, 2, 3), (4, 0, 2), (5, 6, 2)] {
+            let update = Update { writes: vec![run(k[0], first, len)], copies: Vec::new() };
+            j.updated(9, &[wire; 4], vec![k[0]], Vec::new(), &update);
+        }
+        let last = |j: &Journal| wires(j, &[k[0]]).iter().map(|w| w[0]).collect::<Vec<_>>();
+        assert_eq!(last(&j), [1, 2, 3, 4, 5], "descriptor 5 is still the first update's");
+        let update = Update { writes: vec![run(k[0], 5, 1)], copies: Vec::new() };
+        j.updated(9, &[6; 4], vec![k[0]], Vec::new(), &update);
+        assert_eq!(last(&j), [1, 3, 4, 5, 6], "and now nothing is");
+    }
+
+    /// What a copy put in a set came from the updates of the set it read, so those stay for as
+    /// long as the copy does, though the guest has written over them since -- and go with it.
+    #[test]
+    fn a_copy_keeps_the_updates_it_read_from() {
+        let k = keys(2);
+        let (staging, set) = (k[0], k[1]);
+        let mut j = Journal::new();
+        j.created(1, &[1; 4], vec![staging], Vec::new());
+        j.created(1, &[2; 4], vec![set], Vec::new());
+        let write = |set| Update { writes: vec![run(set, 0, 1)], copies: Vec::new() };
+        let copy = Update {
+            writes: Vec::new(),
+            copies: vec![(vec![run(staging, 0, 1)], vec![run(set, 3, 1)])],
+        };
+        j.updated(9, &[3; 4], vec![staging], Vec::new(), &write(staging));
+        j.updated(9, &[4; 4], vec![staging, set], Vec::new(), &copy);
+        j.updated(9, &[5; 4], vec![staging], Vec::new(), &write(staging));
+        let last = |j: &Journal, live: &[ObjectKey]| {
+            wires(j, live).iter().map(|w| w[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(last(&j, &[staging, set]), [1, 2, 3, 4, 5]);
+        assert_eq!(last(&j, &[set]), [1, 2, 3, 4], "the set it read is made again to read it");
+        j.compact(&Some_(vec![set]));
+        assert_eq!(last(&j, &[set]), [1, 2, 3, 4], "and a compaction agrees with the export");
+        let update = Update { writes: vec![run(set, 3, 1)], copies: Vec::new() };
+        j.updated(9, &[6; 4], vec![set], Vec::new(), &update);
+        assert_eq!(last(&j, &[set]), [2, 6], "written over, it needs neither");
+    }
+
+    /// Updates of a set that is gone are dropped at a compaction, as an entry about anything gone
+    /// is.
+    #[test]
+    fn the_updates_of_a_set_that_is_gone_are_compacted_away() {
+        let k = keys(2);
+        let mut j = Journal::new();
+        for set in &k {
+            j.created(1, &[1; 4], vec![*set], Vec::new());
+            let update = Update { writes: vec![run(*set, 0, 4)], copies: Vec::new() };
+            j.updated(9, &[2; 4], vec![*set], Vec::new(), &update);
+        }
+        assert_eq!(j.len(), 4);
+        j.compact(&Some_(vec![k[0]]));
+        assert_eq!(j.len(), 2);
     }
 
     /// The memory a bind names is a reference, so its allocate is dragged in rather than being

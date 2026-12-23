@@ -6166,6 +6166,55 @@ SABOTAGES = [
         '',
         'at_the_limit_waits_for_a_ticket_to_come_back',
     ),
+    (
+        'an update keeps every one it replaced, and the journal grows with the session',
+        'src/venus/updates.rs',
+        'k.holds == 0 && k.needed == 0',
+        'k.holds == usize::MAX && k.needed == 0',
+        'a_descriptor_set_rewritten_for_ever_keeps_its_last_writes_only',
+    ),
+    (
+        'an update partly written over loses the descriptors before the write',
+        'src/venus/updates.rs',
+        '            if start < first {\n',
+        '            if false {\n',
+        'the_updates_kept_leave_the_sets_as_all_of_them_would',
+    ),
+    (
+        'an update partly written over loses the descriptors after the write',
+        'src/venus/updates.rs',
+        '            if stop > end {\n',
+        '            if false {\n',
+        'the_updates_kept_leave_the_sets_as_all_of_them_would',
+    ),
+    (
+        'a copy does not keep the updates it read from',
+        'src/venus/updates.rs',
+        '                if source != by && ',
+        '                if source == Seq(0) && ',
+        'the_updates_kept_leave_the_sets_as_all_of_them_would',
+    ),
+    (
+        'an export leaves out what a kept copy read from',
+        'src/venus/updates.rs',
+        '                queue.extend(&self.kept[&seq].needs);\n',
+        '',
+        'the_updates_kept_leave_the_sets_as_all_of_them_would',
+    ),
+    (
+        'the updates of a set that is gone are never dropped',
+        'src/venus/journal.rs',
+        '        self.updates.compact(live);\n',
+        '',
+        'the_updates_of_a_set_that_is_gone_are_compacted_away',
+    ),
+    (
+        'the journal is not told which descriptors an update wrote',
+        'src/venus/context.rs',
+        '                self.note = Some(Note::Updated(self.update_of(writes, copies)));\n',
+        '',
+        'the_commands_with_two_counts_deliver_both_arrays',
+    ),
 ]
 
 # Not here, and deliberately: "the ring loop never calls `wait_ring.changed()` after advancing the

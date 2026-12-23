@@ -724,6 +724,11 @@ impl SetFacts {
         elem: u32,
         count: u32,
     ) -> Result<Vec<(&BindingFacts, u32)>, &'static str> {
+        Ok(self.runs(binding, elem, count)?.into_iter().map(|r| (r.of, r.len)).collect())
+    }
+
+    /// [`SetFacts::span`], with where in the set each run is.
+    fn runs(&self, binding: u32, elem: u32, count: u32) -> Result<Vec<SetRun<'_>>, &'static str> {
         let bindings = &self.layout.bindings;
         let first = bindings.get(&binding).ok_or("named a binding its set does not have")?;
         let (mut b, mut e, mut left, mut out) = (binding, elem, count, Vec::new());
@@ -739,7 +744,7 @@ impl SetFacts {
                 }
                 let take = (size - e).min(left);
                 if take > 0 {
-                    out.push((here, take));
+                    out.push(SetRun { of: here, binding: b, first: e, len: take });
                 }
                 left -= take;
             }
@@ -750,6 +755,14 @@ impl SetFacts {
             e = 0;
         }
     }
+}
+
+/// Part of one binding that an update covers: `len` descriptors from element `first`.
+struct SetRun<'a> {
+    of: &'a BindingFacts,
+    binding: u32,
+    first: u32,
+    len: u32,
 }
 
 /// Where a pipeline is bound, and so which draws, dispatches or traces it serves.
@@ -887,6 +900,12 @@ impl Pools {
         let child =
             self.owner.get(&handle).and_then(|p| self.open.get_mut(p)?.children.get_mut(&handle));
         child.expect("a set its pool just adopted").set = Some(facts);
+    }
+
+    /// The guest's id for a pool's child.
+    fn id_of<T: Handle>(&self, child: T) -> Option<ObjectId> {
+        let handle = TypedHandle::of(child);
+        Some(self.open.get(self.owner.get(&handle)?)?.children.get(&handle)?.id)
     }
 
     /// What a live descriptor set was allocated as.
@@ -9887,6 +9906,25 @@ impl Driver {
 
     /// Write and copy descriptors: `vkUpdateDescriptorSets`.
     ///
+    /// Which bindings of `set` an update of `count` descriptors from element `elem` of `binding`
+    /// covers, each as `(binding, first, len)`. None, for a set or a range this renderer has no
+    /// record of, which an update that was checked does not name.
+    pub fn descriptor_runs(
+        &self,
+        set: VkDescriptorSet,
+        binding: u32,
+        elem: u32,
+        count: u32,
+    ) -> Vec<(u32, u32, u32)> {
+        let runs = self.pools.set(set).and_then(|s| s.runs(binding, elem, count).ok());
+        runs.into_iter().flatten().map(|r| (r.binding, r.first, r.len)).collect()
+    }
+
+    /// The guest's id for a live descriptor set.
+    pub fn descriptor_set_id(&self, set: VkDescriptorSet) -> Option<ObjectId> {
+        self.pools.id_of(set)
+    }
+
     /// Alone among the commands here it returns nothing -- Vulkan gives it no failure to report,
     /// because everything it could refuse is a validation error the guest was required not to
     /// commit. So a device this table does not have is a silent no-op, the same as a destroy.

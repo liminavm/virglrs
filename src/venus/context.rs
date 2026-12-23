@@ -197,6 +197,7 @@ use super::proto::types::{
 use super::ring::{ReplyStream, ReplyStreamError, Ring, RingControl, RingError, ShmResources};
 use super::ring_thread::{BarrierWaiter, RingThread, RingWaiter, WaitRing, seqno_ge};
 use super::sync;
+use super::updates::{Run, Update};
 use super::vkr::ContextKey;
 use crate::budget::{Account, Budget};
 use crate::vulkan::Global;
@@ -1563,6 +1564,19 @@ fn record(
             h.journal.skip(cmd_type);
             return;
         }
+        Some(Note::Updated(update)) => {
+            let ty = VkObjectType::VK_OBJECT_TYPE_DESCRIPTOR_SET;
+            let (sets, refs) = {
+                let t = h.objects.borrow();
+                let of = |id: &ObjectId| Some((t.key_of(*id)?, t.get(*id)?.ty == ty));
+                let (sets, refs): (Vec<_>, Vec<_>) =
+                    named.iter().filter_map(of).partition(|(_, set)| *set);
+                let keys = |of: Vec<(ObjectKey, bool)>| of.into_iter().map(|(k, _)| k).collect();
+                (keys(sets), keys(refs))
+            };
+            h.journal.updated(cmd_type, &wire, sets, refs, &update);
+            return;
+        }
         None => {}
     }
 
@@ -1734,16 +1748,15 @@ fn releases_a_create(cmd: VkCommandTypeEXT) -> bool {
 /// Commands that write into objects they do not own, and the types of the objects they write into.
 ///
 /// A short explicit list, unlike the recordings: there is no naming rule that picks these out, and
-/// a wrong guess here is not a missing entry but a stale one -- an entry claiming to describe a
-/// descriptor set that has been freed and reallocated.
+/// a wrong guess here is not a missing entry but a stale one -- an entry claiming to describe an
+/// object that has been destroyed. Descriptor updates are not on it: a later one replaces what an
+/// earlier one wrote, so they come through `Note::Updated` and [`super::updates`].
 ///
 /// The types are what separate the two halves of what such a command names. A bind names a buffer
-/// and the memory it is bound to; a descriptor write names the set and every buffer, view and
-/// sampler it points at. Only the first of each pair is what the entry is *about* -- the entry
-/// stops being true when the thing it wrote into is gone, not when something it merely pointed at
-/// is. Keying on all of them together loses a `vkBindBufferMemory2` over two buffers entirely
-/// when either one is destroyed, taking the surviving buffer's binding with it -- and a binding,
-/// unlike a descriptor write, is never sent again.
+/// and the memory it is bound to. Only the first is what the entry is *about* -- the entry stops
+/// being true when the thing it wrote into is gone, not when something it merely pointed at is. Keying on all of them together loses a `vkBindBufferMemory2` over two buffers entirely
+/// when either one is destroyed, taking the surviving buffer's binding with it -- and a binding
+/// is never sent again.
 ///
 /// Three served commands do write into an object they do not own and are still left off, each for
 /// a reason that is not "nobody thought about it":
@@ -1770,14 +1783,9 @@ const _: () = assert!(
 );
 
 fn mutates(cmd: VkCommandTypeEXT) -> Option<&'static [VkObjectType]> {
-    const SET: VkObjectType = VkObjectType::VK_OBJECT_TYPE_DESCRIPTOR_SET;
     const BUFFER: VkObjectType = VkObjectType::VK_OBJECT_TYPE_BUFFER;
     const IMAGE: VkObjectType = VkObjectType::VK_OBJECT_TYPE_IMAGE;
     match cmd {
-        // Both the written set and a copy's source set: a copy from a set that is gone describes
-        // nothing, so it is right for that to end the entry too.
-        VkCommandTypeEXT::VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT
-        | VkCommandTypeEXT::VK_COMMAND_TYPE_vkUpdateDescriptorSetWithTemplate_EXT => Some(&[SET]),
         VkCommandTypeEXT::VK_COMMAND_TYPE_vkBindBufferMemory_EXT
         | VkCommandTypeEXT::VK_COMMAND_TYPE_vkBindBufferMemory2_EXT => Some(&[BUFFER]),
         VkCommandTypeEXT::VK_COMMAND_TYPE_vkBindImageMemory_EXT
@@ -2020,6 +2028,10 @@ enum Note {
     /// reach into the object table -- and because finding them itself meant scanning every entry
     /// it had ever kept, on a command a compositor can send every frame.
     PoolReset(Vec<ObjectKey>),
+    /// It wrote these descriptors, and copied those: what each descriptor's contents come from is
+    /// what an update is kept for, and only the handler has both the set's layout and the object
+    /// table to say it with.
+    Updated(Update),
 }
 
 /// What a handler asks of the batch loop about the command it just ran.
@@ -2054,6 +2066,46 @@ impl Ask {
 }
 
 impl Handlers<'_> {
+    /// Which descriptors an update writes, and which it copies from, for the journal.
+    fn update_of(
+        &self,
+        writes: super::cs::Decoded<
+            '_,
+            [super::proto::types::VkWriteDescriptorSet],
+            super::cs::Checked,
+        >,
+        copies: super::cs::Decoded<
+            '_,
+            [super::proto::types::VkCopyDescriptorSet],
+            super::cs::Checked,
+        >,
+    ) -> Update {
+        let t = self.objects.borrow();
+        let runs = |handle, binding, elem, count| -> Vec<Run> {
+            let Some(set) = self.driver.descriptor_set_id(handle).and_then(|id| t.key_of(id))
+            else {
+                return Vec::new();
+            };
+            let runs = self.driver.descriptor_runs(handle, binding, elem, count);
+            runs.into_iter().map(|(binding, first, len)| Run { set, binding, first, len }).collect()
+        };
+        Update {
+            writes: writes
+                .iter()
+                .flat_map(|w| runs(w.dstSet, w.dstBinding, w.dstArrayElement, w.descriptorCount))
+                .collect(),
+            copies: copies
+                .iter()
+                .map(|c| {
+                    (
+                        runs(c.srcSet, c.srcBinding, c.srcArrayElement, c.descriptorCount),
+                        runs(c.dstSet, c.dstBinding, c.dstArrayElement, c.descriptorCount),
+                    )
+                })
+                .collect(),
+        }
+    }
+
     /// The ring a command named, or a rejection. Zero is no ring: it is `VK_NULL_HANDLE` in the
     /// space the guest names objects from, and it is what the journal writes for the context's
     /// own stream, so a ring called 0 would replay on the wrong decoder. The integer is parsed
@@ -5314,7 +5366,10 @@ impl Commands for Handlers<'_> {
             Some(facts) => writes.validate(&facts).and_then(|w| Ok((w, copies.validate(&facts)?))),
         };
         match checked {
-            Ok((writes, copies)) => self.driver.update_descriptor_sets(args.device, writes, copies),
+            Ok((writes, copies)) => {
+                self.note = Some(Note::Updated(self.update_of(writes, copies)));
+                self.driver.update_descriptor_sets(args.device, writes, copies)
+            }
             Err(why) => self.reject(why),
         }
     }
@@ -14636,6 +14691,11 @@ mod tests {
         fns.plant_vkCmdPushConstants(push);
 
         let objects = Shared::new();
+        let ty = VkObjectType::VK_OBJECT_TYPE_DESCRIPTOR_SET;
+        objects
+            .borrow_mut()
+            .add(ObjectId(0x31), ty, super::super::cs::HostHandle::forged(0x300), None)
+            .expect("the set");
         let mut driver = Driver::new(Account::for_test(None));
         driver.plant_device(VkDevice::forged(DEVICE), fns);
         driver.plant_limits(
@@ -14651,14 +14711,17 @@ mod tests {
             &[(VkCommandBuffer::forged(CB.0), ObjectId(CB.1))],
         );
         driver.plant_queue(VkDevice::forged(DEVICE), VkQueue::forged(QUEUE));
-        // The set the updates below name: binding 0, holding one sampler.
-        let binding = super::super::proto::types::VkDescriptorSetLayoutBinding {
-            descriptorCount: 1,
-            ..Default::default()
-        };
+        // The set the updates below name: binding 0, holding one sampler, and binding 1, two more.
+        let bindings = [(0, 1), (1, 2)].map(|(binding, count)| {
+            super::super::proto::types::VkDescriptorSetLayoutBinding {
+                binding,
+                descriptorCount: count,
+                ..Default::default()
+            }
+        });
         let layout = super::super::proto::types::VkDescriptorSetLayoutCreateInfo {
-            bindingCount: 1,
-            pBindings: &binding,
+            bindingCount: 2,
+            pBindings: bindings.as_ptr(),
             ..Default::default()
         };
         driver.plant_sets(
@@ -14751,6 +14814,36 @@ mod tests {
         args.plant_pDescriptorCopies(&copies);
         h.vkUpdateDescriptorSets(&mut args);
         SAW.with_borrow(|w| assert_eq!(w.updated, [(3, 1)], "each count with its own array"));
+
+        // The journal is told which descriptors that was, binding by binding, since an update may
+        // run on from one into the next.
+        let on = VkWriteDescriptorSet {
+            descriptorCount: 3,
+            pImageInfo: [Default::default(); 3].as_ptr(),
+            ..write
+        };
+        let (writes, copies) = (
+            [on],
+            [VkCopyDescriptorSet {
+                descriptorCount: 1,
+                dstBinding: 1,
+                dstArrayElement: 1,
+                ..copies[0]
+            }],
+        );
+        let mut args = vn_command_vkUpdateDescriptorSets::default();
+        args.device = VkDevice::forged(DEVICE);
+        args.plant_pDescriptorWrites(&writes);
+        args.plant_pDescriptorCopies(&copies);
+        h.vkUpdateDescriptorSets(&mut args);
+        assert!(h.rejected().is_none(), "{:?}", h.rejected());
+        let set = objects.borrow().key_of(ObjectId(0x31)).expect("the set");
+        let run = |binding, first, len| Run { set, binding, first, len };
+        let want = Update {
+            writes: vec![run(0, 0, 1), run(1, 0, 2)],
+            copies: vec![(vec![run(0, 0, 1)], vec![run(1, 1, 1)])],
+        };
+        assert_eq!(h.note, Some(Note::Updated(want)));
 
         // The bytes are the command, and the offset travels beside them without becoming them.
         let values = [0xdeu8, 0xad, 0xbe, 0xef, 0x01];

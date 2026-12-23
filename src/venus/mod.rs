@@ -27,4 +27,5 @@ pub mod ring;
 pub mod ring_thread;
 pub mod sync;
 pub mod tally;
+pub mod updates;
 pub mod vkr;
