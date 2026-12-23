@@ -72,30 +72,59 @@ pub struct Capture {
 
 impl Capture {
     pub fn new() -> Capture {
-        let mut bytes = Vec::new();
+        Capture::sized(0, 0)
+    }
+
+    /// Room for `entries` levels holding `bytes` between them.
+    ///
+    /// A desktop's textures are hundreds of MiB, and a buffer that doubles its way there leaves
+    /// each size it outgrew behind: macOS's allocator keeps a large block it is given back, and
+    /// the pages stay in the VMM's footprint.
+    pub fn sized(entries: usize, bytes: usize) -> Capture {
+        let mut bytes = Vec::with_capacity(
+            size_of_val(&MAGIC) + size_of_val(&VERSION) + entries * HEADER + bytes,
+        );
         bytes.extend_from_slice(&MAGIC.to_le_bytes());
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         Capture { bytes, account: Account::default() }
     }
 
-    /// One level of one resource, at the region it was read from.
+    /// One level of one resource, at the region it was read from: `read` fills `size` bytes, in
+    /// place, since a level of a large texture is itself a large buffer.
     ///
     /// The region travels with the bytes rather than beside them: a restore that recomputed the
     /// box from the resource would be trusting that the resource is still the size it was, and
     /// the whole point of this blob is that it is read back into a world that was rebuilt.
-    pub fn push(&mut self, res: ResourceHandle, level: u32, region: Box3, bytes: &[u8]) {
+    ///
+    /// A level `read` fails on is [`skipped`](Self::skipped).
+    pub fn push<E>(
+        &mut self,
+        res: ResourceHandle,
+        level: u32,
+        region: Box3,
+        size: usize,
+        read: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) {
+        let entry = self.bytes.len();
         for v in [res.get(), level, region.width as u32, region.height as u32, region.depth as u32]
         {
             self.bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.bytes.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        self.bytes.extend_from_slice(bytes);
-        self.account.entries += 1;
+        self.bytes.extend_from_slice(&(size as u32).to_le_bytes());
+        let at = self.bytes.len();
+        self.bytes.resize(at + size, 0);
+        match read(&mut self.bytes[at..]) {
+            Ok(()) => self.account.entries += 1,
+            Err(_) => {
+                self.bytes.truncate(entry);
+                self.skipped();
+            }
+        }
     }
 
     /// A level that could not be read back. Counted, never written as zeros: bytes nobody
     /// produced would restore over content the guest may still have.
-    pub fn skipped(&mut self) {
+    fn skipped(&mut self) {
         self.account.skipped += 1;
     }
 
@@ -184,13 +213,21 @@ mod tests {
         Box3 { x: 0, y: 0, z: 0, width: w, height: h, depth: d }
     }
 
+    fn push(c: &mut Capture, handle: u32, level: u32, region: Box3, bytes: &[u8]) {
+        c.push(res(handle), level, region, bytes.len(), |to| {
+            to.copy_from_slice(bytes);
+            Ok::<_, ()>(())
+        });
+    }
+
     #[test]
     fn a_capture_parses_back_into_what_went_into_it() {
         let mut c = Capture::new();
-        c.push(res(7), 0, region(4, 2, 1), &[1, 2, 3, 4, 5, 6, 7, 8]);
-        c.push(res(7), 1, region(2, 1, 1), &[9, 10]);
-        c.push(res(9), 0, region(1, 1, 1), &[]);
-        c.skipped();
+        push(&mut c, 7, 0, region(4, 2, 1), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        push(&mut c, 7, 1, region(2, 1, 1), &[9, 10]);
+        push(&mut c, 9, 0, region(1, 1, 1), &[]);
+        // Nothing of a level that could not be read back is in the blob.
+        c.push(res(8), 0, region(2, 2, 1), 16, |_| Err(()));
         c.excluded();
         assert_eq!(c.account(), Account { entries: 3, skipped: 1, excluded: 1, dropped: 0 });
 
@@ -214,6 +251,18 @@ mod tests {
         assert!(e[2].bytes.is_empty());
     }
 
+    #[test]
+    fn a_sized_capture_is_filled_without_growing() {
+        let levels = [vec![1u8; 4096], vec![2; 64], vec![3; 1 << 20]];
+        let mut c = Capture::sized(levels.len(), levels.iter().map(Vec::len).sum());
+        let room = c.bytes.capacity();
+        for (level, bytes) in levels.iter().enumerate() {
+            push(&mut c, 1, level as u32, region(1, 1, 1), bytes);
+        }
+        assert_eq!(c.bytes.capacity(), room);
+        assert_eq!(c.into_bytes().len(), room, "sized for more than went in");
+    }
+
     /// An empty world is a valid blob with no entries -- distinct from no blob at all, which is
     /// what a context this renderer does not serve answers.
     #[test]
@@ -233,7 +282,7 @@ mod tests {
         assert_eq!(entries(&wrong), Err(Malformed::NotAContentBlob));
 
         let mut c = Capture::new();
-        c.push(res(7), 0, region(4, 1, 1), &[1, 2, 3, 4]);
+        push(&mut c, 7, 0, region(4, 1, 1), &[1, 2, 3, 4]);
         let blob = c.into_bytes();
         // A length that outruns the bytes behind it, which is the shape a truncated store has.
         assert_eq!(entries(&blob[..blob.len() - 1]), Err(Malformed::Truncated));

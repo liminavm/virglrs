@@ -1904,17 +1904,17 @@ impl Renderer {
             .map(|(h, _)| *h)
             .collect();
 
-        let mut capture = content::Capture::new();
-        for handle in handles {
-            let Some(plan) = self.content_plan(handle) else {
+        let plans: Vec<_> = handles.into_iter().map(|h| (h, self.content_plan(h))).collect();
+        let sizes = || plans.iter().flat_map(|(_, p)| p).flatten().map(|(_, _, size)| size);
+        let mut capture = content::Capture::sized(sizes().count(), sizes().sum());
+        for (handle, plan) in plans {
+            let Some(plan) = plan else {
                 capture.excluded();
                 continue;
             };
             let own = self.with_resource(handle, |r| r.iov.clone()).unwrap_or_default();
             let own = Iov::new(&own);
             for (level, region, size) in plan {
-                let mut bytes = vec![0u8; size];
-                let span = crate::guest_mem::HostSpanMut::new(&mut bytes);
                 let info = transfer::Info {
                     level,
                     stride: 0,
@@ -1924,21 +1924,16 @@ impl Renderer {
                     synchronized: true,
                 };
                 let v = self.vrend.as_mut().expect("a classic context needs vrend");
-                match v.transfer(
-                    Some(classic),
-                    handle,
-                    Some(&own),
-                    transfer::Through::ToGuest(&span.iov()),
-                    &info,
-                ) {
-                    // Counted, and nothing written: a level that could not be read back has no
-                    // bytes, and zeros in its place would restore over whatever the guest still
-                    // holds. The C writes them, having called `calloc` so at least they are
-                    // deterministic zeros rather than heap garbage -- which is the tell that the
-                    // entry should not have been there at all.
-                    Err(_) => capture.skipped(),
-                    Ok(()) => capture.push(handle, level, region, &bytes),
-                }
+                // A level that cannot be read back is counted, and nothing written: zeros in its
+                // place would restore over whatever the guest still holds. The C writes them,
+                // having called `calloc` so at least they are deterministic zeros rather than
+                // heap garbage -- which is the tell that the entry should not have been there at
+                // all.
+                capture.push(handle, level, region, size, |bytes| {
+                    let span = crate::guest_mem::HostSpanMut::new(bytes);
+                    let to = transfer::Through::ToGuest(&span.iov());
+                    v.transfer(Some(classic), handle, Some(&own), to, &info)
+                });
             }
         }
         let account = capture.account();
