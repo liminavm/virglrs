@@ -47,5 +47,15 @@ is not there is a mismatch. What is unfinished is under *Owed, and waiting on wo
 - **A refusal wider than the specification.** Asking again for a queue or a physical device is legal,
   and was refused as a duplicate (5520666). *Closes it:* name the specification's rule in the check,
   and test the legal neighbour of what it refuses.
+- **An export of what was accepted, not of what is held.** A snapshot carried state commands naming
+  resources the guest had since freed, and one refused command refuses the whole restore (fd626a9,
+  2fd52a9). *Closes it:* ask what each name still stands for when it is exported, not when it came.
+- **History kept where state was meant.** The venus journal held every descriptor update for the life
+  of its set, so memory and snapshots grew with each frame (4f3c778). *Closes it:* keep the entry
+  while something is still what it wrote.
+- **Two waits that need each other.** The render thread waited at the fence depth for a batch whose
+  answer it had itself to give (197a1b6). *Closes it:* whoever waits first answers what waits for it.
+- **A start that is taken for granted.** A thread was started with `expect`, and a guest can start
+  them until one fails (66c1276). *Closes it:* the start is fallible, and counted in the budget.
 - **Folklore from the C.** A comment in the C tree states a limitation that is no longer true.
   *Closes it:* reproduce it in the harness before porting it (`CLAUDE.md`).
