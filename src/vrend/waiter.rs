@@ -41,7 +41,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::debug;
 use super::egl::{self, ThreadDisplay};
 use super::gl::{Fence, FenceWait, Gl};
-use super::in_flight::Ticket;
+use super::in_flight::{Bell, Ticket};
 use super::video::pending::Landing;
 use crate::fence;
 use crate::ids::{ClientFenceId, ContextId, FenceId, RingIdx};
@@ -139,6 +139,9 @@ pub struct Pump {
     /// The VMM's end, readable while a ring is unanswered. A socket rather than an eventfd,
     /// so it is the same on both hosts.
     bell: UnixStream,
+    /// Rung with every ask as well, for a render thread that is not at the VMM's poll but held
+    /// at the fence depth; see [`super::in_flight`].
+    held: Bell,
 }
 
 #[derive(Default)]
@@ -154,11 +157,11 @@ struct PumpState {
 }
 
 impl Pump {
-    fn new() -> std::io::Result<Pump> {
+    fn new(held: Bell) -> std::io::Result<Pump> {
         let (bell, ring) = UnixStream::pair()?;
         bell.set_nonblocking(true)?;
         ring.set_nonblocking(true)?;
-        Ok(Pump { state: Mutex::default(), served: Condvar::new(), ring, bell })
+        Ok(Pump { state: Mutex::default(), served: Condvar::new(), ring, bell, held })
     }
 
     /// A descriptor that is readable while the waiter needs [`Pump::serve`] to run. Taking it is
@@ -188,9 +191,16 @@ impl Pump {
                 Err(e) => panic!("ringing the renderer's poll descriptor failed: {e}"),
             }
         }
+        self.held.ring();
         while g.served < mine && !g.stopped {
             g = self.served.wait(g).expect("the pump lock is never held across a panic");
         }
+    }
+
+    /// Whether the waiter is stopped on an ask no serve has answered.
+    pub fn wanted(&self) -> bool {
+        let g = self.state.lock().expect("the pump lock is never held across a panic");
+        g.served < g.asked
     }
 
     /// The render thread's half: silence the bell, run `check`, and release every ring made
@@ -246,11 +256,13 @@ impl Waiter {
         gl: Gl,
         sink: fence::Handle,
         debug: debug::Switches,
+        held: Bell,
     ) -> Waiter {
         let q =
             Arc::new((Mutex::new(Queue { jobs: VecDeque::new(), stopped: false }), Condvar::new()));
         let qt = Arc::clone(&q);
-        let pump = Arc::new(Pump::new().expect("a socket pair for the renderer's poll descriptor"));
+        let pump =
+            Arc::new(Pump::new(held).expect("a socket pair for the renderer's poll descriptor"));
         let pt = Arc::clone(&pump);
         let thread = std::thread::Builder::new()
             .name("virglrs-glwait".into())
@@ -358,8 +370,9 @@ fn run(
         // count must not also wait on those.
         drop(job.owed.ticket);
         // The work has run, so a parked query it covers is ready; the render thread writes it
-        // before the guest is told it may read. After the ticket, because a batch held at the
-        // fence depth would otherwise hold the render thread away from the poll.
+        // before the guest is told it may read. After the ticket, so that a batch
+        // held at the fence depth by this fence is already free to go; one held by a fence queued
+        // behind it is woken by the ask, and answers from there.
         if job.owed.queries {
             pump.ask();
         }
@@ -573,6 +586,7 @@ mod tests {
             Gl::new(winsys.procs(), crate::vrend::features::Api::Gles(30)),
             retirement.handle(),
             debug::Switches::default(),
+            Bell::default(),
         );
 
         let black = |gl: &Gl| {
@@ -611,7 +625,7 @@ mod tests {
         let sync = gl.fence().expect("the driver gives a sync object");
         // With a ticket, so the same run checks that the context's in-flight count is given back
         // once the GPU is past the sync -- and not before: nothing retires ahead of this job.
-        let gate = crate::vrend::in_flight::Gate::default();
+        let gate = crate::vrend::in_flight::Gate::new(Bell::default());
         waiter.retire_context(
             Owed {
                 pictures: Vec::new(),
@@ -791,6 +805,7 @@ mod tests {
             Gl::new(winsys.procs(), crate::vrend::features::Api::Gles(30)),
             retirement.handle(),
             debug::Switches::default(),
+            Bell::default(),
         );
 
         let landing = Landing::new();

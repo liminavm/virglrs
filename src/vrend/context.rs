@@ -1602,7 +1602,11 @@ pub struct Context {
 
 impl Context {
     /// `vrend_create_context`: a context with sub-context 0, current on this thread.
-    pub fn new(host: &mut Host<'_>) -> Result<Context, EglError> {
+    /// `in_flight` counts its fences; the renderer makes it, to ring what a held batch sleeps on.
+    pub fn new(
+        host: &mut Host<'_>,
+        in_flight: super::in_flight::Gate,
+    ) -> Result<Context, EglError> {
         let mut ctx = Context {
             subs: Subs::default(),
             fault: None,
@@ -1611,7 +1615,7 @@ impl Context {
             replay: None,
             seq: Seq::default(),
             described: crate::Map::default(),
-            in_flight: super::in_flight::Gate::default(),
+            in_flight,
         };
         ctx.create_sub(host, SubContextId(0))?;
         Ok(ctx)
@@ -5839,7 +5843,7 @@ mod tests {
             replay: None,
             seq: Seq::default(),
             described: crate::Map::default(),
-            in_flight: super::super::in_flight::Gate::default(),
+            in_flight: super::super::in_flight::Gate::new(super::super::in_flight::Bell::default()),
         }
     }
 

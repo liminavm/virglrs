@@ -159,6 +159,8 @@ pub struct Vrend {
     /// How many fences one context may have in the waiter's queue before its next batch waits for
     /// the oldest to retire; 0 for no bound. See [`super::in_flight`].
     fence_depth: usize,
+    /// What a batch held at that bound sleeps on: every context's count and the waiter ring it.
+    held: super::in_flight::Bell,
     /// What the bound has cost since it last said so.
     throttled: Throttled,
 }
@@ -464,6 +466,7 @@ impl Vrend {
         // for a waiter to hold and no waiter to start -- which is also what the C does here: a VMM
         // that asked for neither THREAD_SYNC nor ASYNC_FENCE_CB has no sync thread either, and
         // checks its fences when it polls.
+        let held = super::in_flight::Bell::default();
         let waiter = match winsys.thread_display() {
             None => None,
             Some(display) => match winsys.create_context(version, Some(&ctx0)) {
@@ -473,6 +476,7 @@ impl Vrend {
                     Gl::new(winsys.procs(), api).reading(robust),
                     fences,
                     debug,
+                    held.clone(),
                 )),
                 Err(e) => {
                     eprintln!(
@@ -515,6 +519,7 @@ impl Vrend {
             debug,
             fence_finish: std::env::var("VIRGLRS_FENCE_FINISH").as_deref() == Ok("1"),
             fence_depth: fence_depth_from_env(),
+            held,
             throttled: Throttled::default(),
         })
     }
@@ -585,6 +590,7 @@ impl Vrend {
             debug,
             fence_finish: _,
             fence_depth: _,
+            held: _,
             throttled: _,
         } = self;
         let host = Host {
@@ -752,8 +758,9 @@ impl Vrend {
 
     pub fn context_create(&mut self, ctx: ClassicCtx, guest: &dyn Guest) -> Result<(), EglError> {
         let id = ctx.id();
+        let gate = super::in_flight::Gate::new(self.held.clone());
         let (mut host, contexts) = self.split(id, guest);
-        let c = Context::new(&mut host)?;
+        let c = Context::new(&mut host, gate)?;
         contexts.insert(id, c);
         Ok(())
     }
@@ -778,7 +785,7 @@ impl Vrend {
         guest: &dyn Guest,
     ) -> Option<Result<(), Fault>> {
         let id = ctx.id();
-        self.hold_to_fence_depth(id);
+        self.hold_to_fence_depth(id, guest);
         // One tick per batch, before anything in it runs. It is what says a guest has had no
         // opportunity to rewrite its pages since a copy of them was taken -- see
         // [`resource::GuestPixels`] -- so it must move exactly when that stops being true.
@@ -796,14 +803,20 @@ impl Vrend {
     /// fences in the waiter's queue. See [`super::in_flight`].
     ///
     /// Only with a waiter: without one every fence is answered inline and nothing is ever queued.
-    fn hold_to_fence_depth(&mut self, id: ContextId) {
+    /// The waiter may itself be stopped on a query only this thread can answer, with this
+    /// context's fences queued behind it, so the wait polls whenever it is asked to.
+    fn hold_to_fence_depth(&mut self, id: ContextId, guest: &dyn Guest) {
         if self.fence_depth == 0 || self.waiter.is_none() {
             return;
         }
         let Some(gate) = self.contexts.get(&id).map(|c| c.in_flight().clone()) else {
             return;
         };
-        let waited = gate.wait_below(self.fence_depth, FENCE_DEPTH_PATIENCE);
+        let waited = gate.wait_below(self.fence_depth, FENCE_DEPTH_PATIENCE, || {
+            if self.waiter.as_ref().is_some_and(|w| w.pump().wanted()) {
+                self.poll(guest);
+            }
+        });
         self.throttled.note(id, waited, self.fence_depth);
     }
 
@@ -2070,6 +2083,35 @@ mod tests {
         assert_eq!(rig.state(), 1, "VIRGL_QUERY_STATE_DONE is in the pages");
         let after = (&bell).read(&mut [0u8; 1]).map_err(|e| e.kind());
         assert_eq!(after, Err(std::io::ErrorKind::WouldBlock), "and nothing asks for another");
+        rig.finish();
+    }
+
+    /// A batch held at the fence depth answers the query the waiter is stuck behind.
+    ///
+    /// The waiter holds a fence until the render thread has answered its parked query, and every
+    /// fence queued behind it keeps its place in its context's count meanwhile. A render thread
+    /// that only waited for that count would be waiting for itself, until its patience ran out.
+    #[test]
+    fn a_batch_held_at_the_fence_depth_answers_the_query_ahead_of_it() {
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut rig = QueryRig::new();
+        let _bell = rig.v.poll_descriptor().expect("a dup").expect("a waiter, so a descriptor");
+        let heavy = ClassicCtx::for_test(ContextId::new(2).expect("a context id"));
+        rig.v.context_create(heavy, &rig.guest).expect("a second context");
+        rig.end_and_ask();
+        rig.v.fence_context(rig.ctx, RingIdx(0), FenceId(7), &rig.guest);
+        rig.v.fence_depth = 1;
+        rig.v.fence_context(heavy, RingIdx(0), FenceId(8), &rig.guest);
+
+        let began = std::time::Instant::now();
+        rig.v.submit(heavy, &[], &rig.guest).expect("the context").expect("an empty batch runs");
+        let took = began.elapsed();
+        assert!(took < FENCE_DEPTH_PATIENCE / 2, "the batch and the waiter waited {took:?}");
+        assert_eq!(rig.state(), 1, "the query was answered on the way");
+        let ten = std::time::Duration::from_secs(10);
+        assert_eq!(rig.retired.recv_timeout(ten), Ok(7), "its fence went first");
+        assert_eq!(rig.retired.recv_timeout(ten), Ok(8), "then the one behind it");
+        rig.v.context_destroy(heavy, &rig.guest);
         rig.finish();
     }
 

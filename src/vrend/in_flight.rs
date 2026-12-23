@@ -24,6 +24,12 @@
 //! run. A context that never asks for a fence is not bounded by this, and has never been the
 //! problem -- nothing it submitted could be waited for by anything, the guest included.
 //!
+//! **The wait is woken by more than its own fences.** The waiter also stops for this very thread:
+//! it holds a fence whose parked query only the render thread can answer
+//! ([`Pump`](super::waiter::Pump)), and every fence queued behind that one keeps its ticket. So a
+//! wait here ends for either reason, a [`Bell`] both sides ring, and its caller answers what is
+//! asked and waits again.
+//!
 //! **The wait gives up.** A sync that never signals would otherwise hang every context behind a
 //! context that is itself hung. After `patience` the batch runs anyway and the caller is told, so
 //! a stuck GPU degrades to the old unbounded behaviour rather than to a frozen worker.
@@ -31,10 +37,40 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// What a held render thread sleeps on: rung when a ticket comes back, and when the waiter asks
+/// for something only the render thread can do.
+///
+/// It counts rings, so one made between looking at the state and going to sleep is not missed.
+#[derive(Clone, Default)]
+pub struct Bell(Arc<(Mutex<u64>, Condvar)>);
+
+impl Bell {
+    /// Wake whoever is waiting, to look again.
+    pub fn ring(&self) {
+        *self.0.0.lock().expect("the bell is never held across a panic") += 1;
+        self.0.1.notify_all();
+    }
+
+    /// How many rings there have been, to read before looking at what they are about.
+    fn heard(&self) -> u64 {
+        *self.0.0.lock().expect("the bell is never held across a panic")
+    }
+
+    /// Sleep until a ring after the first `heard`, for at most `patience`.
+    fn wait_past(&self, heard: u64, patience: Duration) {
+        let rings = self.0.0.lock().expect("the bell is never held across a panic");
+        let _ = self
+            .0
+            .1
+            .wait_timeout_while(rings, patience, |rings| *rings == heard)
+            .expect("the bell is never held across a panic");
+    }
+}
+
 struct Inner {
     /// Fences of this context the waiter holds and has not yet seen signal.
     queued: Mutex<usize>,
-    released: Condvar,
+    bell: Bell,
 }
 
 /// One context's count of fences in flight. Cloned into whoever needs to wait on it.
@@ -59,13 +95,12 @@ pub enum Waited {
     GaveUp(Duration),
 }
 
-impl Default for Gate {
-    fn default() -> Self {
-        Gate(Arc::new(Inner { queued: Mutex::new(0), released: Condvar::new() }))
-    }
-}
-
 impl Gate {
+    /// A context's count, which rings `bell` as it falls.
+    pub fn new(bell: Bell) -> Gate {
+        Gate(Arc::new(Inner { queued: Mutex::new(0), bell }))
+    }
+
     /// Count one more fence in flight.
     pub fn ticket(&self) -> Ticket {
         *self.0.queued.lock().expect("the in-flight count is never held across a panic") += 1;
@@ -78,35 +113,39 @@ impl Gate {
     }
 
     /// Block while `limit` or more fences are in flight, for at most `patience`.
-    pub fn wait_below(&self, limit: usize, patience: Duration) -> Waited {
-        let began = Instant::now();
-        let mut queued =
-            self.0.queued.lock().expect("the in-flight count is never held across a panic");
-        if *queued < limit {
+    ///
+    /// `answer` is run before every sleep, and does whatever the waiter is asking of this thread;
+    /// the fences counted here may be queued behind the one it is asking for.
+    pub fn wait_below(&self, limit: usize, patience: Duration, mut answer: impl FnMut()) -> Waited {
+        if self.queued() < limit {
             return Waited::No;
         }
-        while *queued >= limit {
+        let began = Instant::now();
+        loop {
+            // Before looking at either: a ring after this cuts the sleep below short.
+            let heard = self.0.bell.heard();
+            answer();
+            if self.queued() < limit {
+                return Waited::For(began.elapsed());
+            }
             let left = patience.saturating_sub(began.elapsed());
             if left.is_zero() {
                 return Waited::GaveUp(began.elapsed());
             }
-            queued = self
-                .0
-                .released
-                .wait_timeout(queued, left)
-                .expect("the in-flight count is never held across a panic")
-                .0;
+            self.0.bell.wait_past(heard, left);
         }
-        Waited::For(began.elapsed())
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let mut queued =
-            self.0.queued.lock().expect("the in-flight count is never held across a panic");
-        *queued = queued.checked_sub(1).expect("a ticket is given back once, after it was taken");
-        self.0.released.notify_all();
+        {
+            let mut queued =
+                self.0.queued.lock().expect("the in-flight count is never held across a panic");
+            *queued =
+                queued.checked_sub(1).expect("a ticket is given back once, after it was taken");
+        }
+        self.0.bell.ring();
     }
 }
 
@@ -118,14 +157,14 @@ mod tests {
 
     #[test]
     fn under_the_limit_does_not_wait() {
-        let gate = Gate::default();
+        let gate = Gate::new(Bell::default());
         let _one = gate.ticket();
-        assert_eq!(gate.wait_below(2, LONG), Waited::No);
+        assert_eq!(gate.wait_below(2, LONG, || ()), Waited::No);
     }
 
     #[test]
     fn a_ticket_given_back_counts_down() {
-        let gate = Gate::default();
+        let gate = Gate::new(Bell::default());
         let one = gate.ticket();
         let two = gate.ticket();
         assert_eq!(gate.queued(), 2);
@@ -138,14 +177,14 @@ mod tests {
     /// is where the waiter gives them back.
     #[test]
     fn at_the_limit_waits_for_a_ticket_to_come_back() {
-        let gate = Gate::default();
+        let gate = Gate::new(Bell::default());
         let held = vec![gate.ticket(), gate.ticket()];
         let hold = Duration::from_millis(200);
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(hold);
             drop(held);
         });
-        match gate.wait_below(2, LONG) {
+        match gate.wait_below(2, LONG, || ()) {
             Waited::For(d) => {
                 assert!(d >= hold / 2, "returned after {d:?}, before any ticket came back")
             }
@@ -155,12 +194,37 @@ mod tests {
         assert_eq!(gate.queued(), 0);
     }
 
+    /// What the waiter asks for while the caller sleeps is answered then, not after patience: the
+    /// ticket the caller wants may only come back once it is.
+    #[test]
+    fn a_ring_wakes_the_wait_to_answer() {
+        let bell = Bell::default();
+        let gate = Gate::new(bell.clone());
+        let mut held = Some(gate.ticket());
+        let asked = Arc::new(Mutex::new(false));
+        let asker = std::thread::spawn({
+            let asked = Arc::clone(&asked);
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                *asked.lock().unwrap() = true;
+                bell.ring();
+            }
+        });
+        let waited = gate.wait_below(1, LONG, || {
+            if *asked.lock().unwrap() {
+                held.take();
+            }
+        });
+        assert!(matches!(waited, Waited::For(_)), "answered while it waited: {waited:?}");
+        asker.join().expect("the asking thread");
+    }
+
     /// A fence that never retires must not hang the caller.
     #[test]
     fn gives_up_when_nothing_comes_back() {
-        let gate = Gate::default();
+        let gate = Gate::new(Bell::default());
         let _stuck = gate.ticket();
-        match gate.wait_below(1, Duration::from_millis(100)) {
+        match gate.wait_below(1, Duration::from_millis(100), || ()) {
             Waited::GaveUp(d) => assert!(d >= Duration::from_millis(100)),
             other => panic!("expected to give up, got {other:?}"),
         }
