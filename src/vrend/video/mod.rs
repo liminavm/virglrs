@@ -67,10 +67,9 @@ pub trait DecodeObserver: Send + Sync {
 static DECODE_OBSERVER: std::sync::RwLock<Option<Arc<dyn DecodeObserver>>> =
     std::sync::RwLock::new(None);
 
-/// Install the observer every codec created from now on reports its decodes to, or take it out.
+/// Install the observer that codecs report their decodes to, or take it out.
 ///
-/// A codec keeps the observer it was created under, as a minted surface keeps its publisher, so
-/// the decode thread reads no global.
+/// A codec takes it when its decode thread starts, at the first decode, and keeps it.
 pub fn set_decode_observer(observer: Option<Arc<dyn DecodeObserver>>) {
     *DECODE_OBSERVER.write().unwrap_or_else(|e| e.into_inner()) = observer;
 }
