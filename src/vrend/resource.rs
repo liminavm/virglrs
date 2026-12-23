@@ -26,7 +26,7 @@ use crate::guest_mem::{Iov, PixelSource};
 use crate::ids::{ContextId, ResourceHandle};
 use crate::surface::{Adoptable, Held, PixelFormat, PlanarFormat, Surface};
 use crate::vrend::context::Guest;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -502,9 +502,13 @@ impl Slots {
     }
 
     /// The commands `ctx`'s rebuild must send before anything else: what described each claimed
-    /// blob attached to it, and what typed each one.
+    /// blob attached to it or in `named`, and what typed each one.
     ///
-    /// Only what is attached to `ctx`: every command reaches a resource through
+    /// `named` is what the rest of the rebuild names. A context may detach a resource that lives
+    /// on elsewhere while a view of its own is still over it; the VMM attaches it again for the
+    /// rebuild, and the view cannot be made until it is typed.
+    ///
+    /// Otherwise only what is attached to `ctx`: every command reaches a resource through
     /// [`Guest::attached`](super::context::Guest::attached), so a context can neither use nor be
     /// asked to type one it does not hold. Handing it the rest asked it to type resources it would
     /// refuse as unknown -- which the global walk escaped only while some other context's attach
@@ -519,10 +523,11 @@ impl Slots {
         &'a mut self,
         ctx: ContextId,
         guest: &'a dyn Guest,
+        named: HashSet<ResourceHandle>,
     ) -> impl Iterator<Item = &'a Vec<u32>> {
         self.sync()
             .iter()
-            .filter(move |(handle, _)| guest.attached(ctx, **handle))
+            .filter(move |(handle, _)| guest.attached(ctx, **handle) || named.contains(*handle))
             .filter_map(|(_, s)| s.resource())
             .flat_map(|r| r.described_by.as_ref().into_iter().chain(r.typed_by.as_ref()))
     }

@@ -64,11 +64,17 @@ impl Units {
 
     /// The commands that rebuild these units as they stand: every view slot from 0 up to the
     /// highest one held, and every sampler slot likewise, empty slots as `None`. `None` for units
-    /// that hold nothing, which a fresh context already has.
-    pub fn rebuild(&self, stage: ShaderStage) -> Option<Vec<u32>> {
+    /// that hold nothing, which a fresh context already has. A slot whose object `there` does not
+    /// answer for is empty too: the rebuild does not make it, and naming it would cost the slots
+    /// after it.
+    pub fn rebuild(
+        &self,
+        stage: ShaderStage,
+        there: impl Fn(ObjectHandle) -> bool,
+    ) -> Option<Vec<u32>> {
         let table = |m: &BTreeMap<u32, ObjectHandle>| -> Vec<Option<ObjectHandle>> {
             let n = m.keys().next_back().map_or(0, |s| s + 1);
-            (0..n).map(|s| m.get(&s).copied()).collect()
+            (0..n).map(|s| m.get(&s).copied().filter(|h| there(*h))).collect()
         };
         let mut wire = Vec::new();
         if !self.views.is_empty() {

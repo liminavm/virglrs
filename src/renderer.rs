@@ -4285,6 +4285,236 @@ mod tests {
         );
     }
 
+    /// One classic context over a window's surface, resource 1, and two buffers, resources 2 and
+    /// 3, for what a snapshot does with state whose resources or objects are gone.
+    #[cfg(target_os = "macos")]
+    struct Rebuild {
+        r: Renderer,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Rebuild {
+        const WINDOW: u32 = 1;
+        const BUFFER: u32 = 2;
+        const OTHER: u32 = 3;
+
+        fn ctx() -> ContextId {
+            ContextId::new(1).unwrap()
+        }
+
+        fn res(id: u32) -> ResourceHandle {
+            ResourceHandle::new(id).unwrap()
+        }
+
+        fn obj(id: u32) -> crate::vrend::proto::ObjectHandle {
+            crate::vrend::proto::ObjectHandle::new(id).unwrap()
+        }
+
+        /// A context attached to those of the three resources that `alive` names, as the VMM
+        /// makes them before it feeds a journal.
+        fn new(alive: &[u32]) -> Rebuild {
+            use crate::vrend::resource::Bind;
+            let mut r =
+                Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
+                    .expect("vrend comes up");
+            r.context_create(Self::ctx(), CapsetId::Virgl, "client".into()).expect("a context");
+            for id in alive {
+                if *id == Self::WINDOW {
+                    let shape = SurfaceShape {
+                        width: 64,
+                        height: 8,
+                        format: crate::surface::PixelFormat::Bgra,
+                        bytes_per_row: 256,
+                    };
+                    r.resource_create_surface(Self::res(*id), shape).expect("a surface");
+                } else {
+                    let args = ClassicArgs {
+                        target: crate::vrend::pipe::TextureTarget::Buffer,
+                        format: crate::vrend::proto::Format::from_wire(64).expect("R8_UNORM"),
+                        bind: Bind::INDEX_BUFFER,
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                        array_size: 1,
+                        last_level: 0,
+                        nr_samples: 0,
+                        flags: crate::vrend::resource::ResourceFlags(0),
+                    };
+                    r.resource_create(Self::res(*id), args, Vec::new()).expect("a buffer");
+                }
+                r.ctx_attach_resource(Self::ctx(), Self::res(*id));
+            }
+            Rebuild { r }
+        }
+
+        fn submit(&mut self, commands: &[crate::vrend::proto::Command]) {
+            let mut wire = Vec::new();
+            for c in commands {
+                crate::vrend::encode::encode(c, &mut wire);
+            }
+            let bytes: Vec<u8> = wire.iter().flat_map(|d| d.to_le_bytes()).collect();
+            let ran = self.r.submit_cmd(Self::ctx(), &bytes);
+            assert!(matches!(ran, Ok(Submitted::Done)), "the live context takes it: {ran:?}");
+        }
+
+        /// Snapshot, and rebuild where `alive` are the resources the guest still holds. How many
+        /// commands the rebuild lost.
+        fn dropped_on_resume(mut self, alive: &[u32]) -> u64 {
+            let ctx = Self::ctx();
+            let journal = self.r.journal_export(ctx).expect("a classic context journals");
+            drop(self);
+            let mut to = Rebuild::new(alive).r;
+            to.replay_begin(ctx).expect("rebuilding");
+            to.journal_restore(ctx, &journal).expect("the journal reads");
+            to.replay_upto(ctx, u64::MAX).expect("nothing poisons");
+            to.replay_end(ctx).expect("the context is here")
+        }
+
+        /// The window typed, and a sampler view (5) and a surface (6) over it.
+        fn over_the_window() -> Vec<crate::vrend::proto::Command<'static>> {
+            use crate::vrend::pipe::{Swizzle, TextureTarget};
+            use crate::vrend::proto::{Command, Format, Object, Plane, SamplerView, Surface};
+            use crate::vrend::resource::Bind;
+            let format = Format::from_wire(1).expect("B8G8R8A8_UNORM");
+            let resource = Self::res(Self::WINDOW);
+            vec![
+                Command::PipeResourceSetType {
+                    resource,
+                    format,
+                    bind: Bind::SAMPLER_VIEW.0 | Bind::RENDER_TARGET.0,
+                    width: 64,
+                    height: 8,
+                    usage: 0,
+                    modifier: 0,
+                    planes: vec![Plane { stride: 256, offset: 0 }],
+                },
+                Command::CreateObject {
+                    handle: Self::obj(5),
+                    object: Object::SamplerView(SamplerView {
+                        resource,
+                        format,
+                        target: TextureTarget::Texture2d,
+                        first_element_or_layers: 0,
+                        last_element_or_levels: 0,
+                        swizzle: [Swizzle::X, Swizzle::Y, Swizzle::Z, Swizzle::W],
+                    }),
+                },
+                Command::CreateObject {
+                    handle: Self::obj(6),
+                    object: Object::Surface(Surface {
+                        resource,
+                        format,
+                        first_element_or_level: 0,
+                        last_element_or_layers: 0,
+                        samples: 0,
+                    }),
+                },
+            ]
+        }
+    }
+
+    /// Mesa drops its reference to an index buffer right after the draw, and sends the next
+    /// `SET_INDEX_BUFFER` only with the next indexed draw, so a buffer the guest freed long ago
+    /// stays named by the last one. The rebuild leaves the slot empty: the live context could not
+    /// have drawn from it either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_freed_index_buffer_is_not_bound_by_a_rebuild() {
+        use crate::vrend::proto::{Command, IndexBuffer, IndexType};
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut live = Rebuild::new(&[Rebuild::BUFFER, Rebuild::OTHER]);
+        live.submit(&[Command::SetIndexBuffer(Some(IndexBuffer {
+            resource: Rebuild::res(Rebuild::BUFFER),
+            index_type: IndexType::U16,
+            offset: 0,
+        }))]);
+        live.r.resource_unref(Rebuild::res(Rebuild::BUFFER));
+        assert_eq!(live.dropped_on_resume(&[Rebuild::OTHER]), 0);
+    }
+
+    /// A uniform buffer the guest replaced with constants leaves through `SET_CONSTANT_BUFFER`,
+    /// which is another slot, so the set that named the buffer is still the last of its kind when
+    /// the buffer is freed. The slot beside it, over a buffer that lives, is rebuilt.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_freed_uniform_buffer_is_not_bound_by_a_rebuild() {
+        use crate::vrend::pipe::ShaderStage;
+        use crate::vrend::proto::Command;
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut live = Rebuild::new(&[Rebuild::BUFFER, Rebuild::OTHER]);
+        let ubo = |index, id| Command::SetUniformBuffer {
+            stage: ShaderStage::Fragment,
+            index,
+            offset: 0,
+            length: 16,
+            resource: Some(Rebuild::res(id)),
+        };
+        live.submit(&[
+            ubo(1, Rebuild::BUFFER),
+            ubo(2, Rebuild::OTHER),
+            Command::SetConstantBuffer { stage: ShaderStage::Fragment, index: 1, data: &[0; 4] },
+        ]);
+        live.r.resource_unref(Rebuild::res(Rebuild::BUFFER));
+        assert_eq!(live.dropped_on_resume(&[Rebuild::OTHER]), 0);
+    }
+
+    /// Views and surfaces over a freed resource are left out of the export, so the sampler units
+    /// and the framebuffer that still hold them are rebuilt without them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn objects_over_a_freed_resource_are_not_bound_by_a_rebuild() {
+        use crate::vrend::pipe::ShaderStage;
+        use crate::vrend::proto::Command;
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut live = Rebuild::new(&[Rebuild::WINDOW]);
+        live.submit(&Rebuild::over_the_window());
+        live.submit(&[
+            Command::SetSamplerViews {
+                stage: ShaderStage::Fragment,
+                start_slot: 0,
+                views: vec![Some(Rebuild::obj(5))],
+            },
+            Command::SetFramebufferState { zsurf: None, cbufs: vec![Some(Rebuild::obj(6))] },
+        ]);
+        live.r.resource_unref(Rebuild::res(Rebuild::WINDOW));
+        assert_eq!(live.dropped_on_resume(&[]), 0);
+    }
+
+    /// A surface destroyed while the framebuffer holds it stays attached here, and its handle is
+    /// free for the guest's next create. The rebuild must not name the handle: nothing is under
+    /// it, or something made later is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_surface_destroyed_while_bound_is_not_bound_by_a_rebuild() {
+        use crate::vrend::proto::{Command, ObjectType};
+        for reused in [false, true] {
+            let _display = crate::vrend::one_display_at_a_time();
+            let mut live = Rebuild::new(&[Rebuild::WINDOW]);
+            live.submit(&Rebuild::over_the_window());
+            live.submit(&[
+                Command::SetFramebufferState { zsurf: None, cbufs: vec![Some(Rebuild::obj(6))] },
+                Command::DestroyObject { kind: ObjectType::Surface, handle: Rebuild::obj(6) },
+            ]);
+            if reused {
+                live.submit(&Rebuild::over_the_window()[2..]);
+            }
+            assert_eq!(live.dropped_on_resume(&[Rebuild::WINDOW]), 0, "handle reused: {reused}");
+        }
+    }
+
+    /// A context may detach a resource that lives on elsewhere while a view over it is still
+    /// here. The view is exported, so what typed the resource has to be exported with it: the
+    /// VMM attaches the resource again for the rebuild, and nothing else types it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_view_over_a_detached_resource_is_exported_with_its_type() {
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut live = Rebuild::new(&[Rebuild::WINDOW]);
+        live.submit(&Rebuild::over_the_window());
+        live.r.ctx_detach_resource(Rebuild::ctx(), Rebuild::res(Rebuild::WINDOW));
+        assert_eq!(live.dropped_on_resume(&[Rebuild::WINDOW]), 0);
+    }
+
     /// A surface minted for the embedder is a texture's storage to a classic context that attaches
     /// and types it, and a share to a venus one: the embedder's renderer and both of ours meet in
     /// the same pages, with no copy between them.

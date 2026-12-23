@@ -21,11 +21,19 @@
 //! the record with the object and there is no pruning to forget. The same applies one level up:
 //! a sub-context's latest-wins state goes with the sub-context, and a blob-defining resource
 //! create goes with the resource.
+//!
+//! **What a retained command names may be gone.** A guest frees a resource, or destroys an object,
+//! that its last set or bind still names: the live context keeps the state, which is harmless, but
+//! a rebuild would name what nothing re-creates. [`Named`] is asked about every handle an exported
+//! state command carries, and one that is gone is exported as an empty slot.
 
 use std::borrow::Cow;
 
+use super::decode::Batch;
+use super::encode::encode;
 use super::pipe::ShaderStage;
-use super::proto::{Cmd, Command};
+use super::proto::{Cmd, Command, ObjectHandle};
+use crate::ids::ResourceHandle;
 
 /// A position in one context's journal.
 ///
@@ -240,6 +248,149 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         | Command::Nop { .. } => return None,
     };
     Some(StateKey { cmd, slot })
+}
+
+/// Which handles a rebuild will find something under, asked of every one an exported command
+/// carries.
+pub struct Named<'a> {
+    /// Whether the resource is alive, and so re-created before the replay.
+    pub resource: &'a mut dyn FnMut(ResourceHandle) -> bool,
+    /// Whether the object is exported, and made before the command that names it.
+    pub object: &'a dyn Fn(ObjectHandle) -> bool,
+}
+
+impl Named<'_> {
+    /// Empty `slot` if the resource in it is gone.
+    fn keep_resource(&mut self, slot: &mut Option<ResourceHandle>) {
+        *slot = slot.filter(|h| (self.resource)(*h));
+    }
+
+    /// Empty `slot` if the object in it is gone.
+    fn keep_object(&self, slot: &mut Option<ObjectHandle>) {
+        *slot = slot.filter(|h| (self.object)(*h));
+    }
+
+    /// Empty the slots of `cmd`, a state command, whose resource or object is gone.
+    ///
+    /// Exhaustive over what [`state_key`] retains: a command that sets state answers here which
+    /// handles it carries, and one added to the protocol does not compile until it does.
+    fn keep(&mut self, cmd: &mut Command<'_>) {
+        match cmd {
+            Command::BindObject { handle, .. } => self.keep_object(handle),
+            Command::SetFramebufferState { zsurf, cbufs } => {
+                self.keep_object(zsurf);
+                cbufs.iter_mut().for_each(|c| self.keep_object(c));
+            }
+            Command::SetStreamoutTargets { targets, .. } => {
+                targets.iter_mut().for_each(|t| self.keep_object(t));
+            }
+            Command::SetRenderCondition { query, .. } => self.keep_object(query),
+            Command::SetVertexBuffers(buffers) => {
+                buffers.iter_mut().for_each(|b| self.keep_resource(&mut b.resource));
+            }
+            Command::SetIndexBuffer(buffer) => {
+                *buffer = buffer.filter(|b| (self.resource)(b.resource));
+            }
+            Command::SetUniformBuffer { resource, .. } => self.keep_resource(resource),
+            Command::SetShaderBuffers { buffers, .. }
+            | Command::SetAtomicBuffers { buffers, .. } => {
+                buffers.iter_mut().for_each(|b| self.keep_resource(&mut b.resource));
+            }
+            Command::SetShaderImages { images, .. } => {
+                images.iter_mut().for_each(|i| *i = i.filter(|i| (self.resource)(i.resource)));
+            }
+
+            // State that names nothing.
+            Command::SetConstantBuffer { .. }
+            | Command::SetViewportState { .. }
+            | Command::SetScissorState { .. }
+            | Command::SetTweaks { .. }
+            | Command::SetFramebufferStateNoAttach { .. }
+            | Command::SetStencilRef { .. }
+            | Command::SetBlendColor(_)
+            | Command::SetClipState(_)
+            | Command::SetSampleMask(_)
+            | Command::SetMinSamples(_)
+            | Command::SetPolygonStipple(_)
+            | Command::SetTessState(_) => {}
+
+            // Not retained as state: see `state_key`.
+            Command::SetSamplerViews { .. }
+            | Command::BindSamplerStates { .. }
+            | Command::BindShader { .. }
+            | Command::Clear { .. }
+            | Command::ClearTexture { .. }
+            | Command::ClearSurface { .. }
+            | Command::DrawVbo { .. }
+            | Command::LaunchGrid { .. }
+            | Command::Blit { .. }
+            | Command::ResourceCopyRegion { .. }
+            | Command::ResourceInlineWrite { .. }
+            | Command::Transfer3d { .. }
+            | Command::CopyTransfer3d { .. }
+            | Command::EndTransfers { .. }
+            | Command::MemoryBarrier { .. }
+            | Command::TextureBarrier { .. }
+            | Command::BeginQuery { .. }
+            | Command::EndQuery { .. }
+            | Command::GetQueryResult { .. }
+            | Command::GetQueryResultQbo { .. }
+            | Command::GetMemoryInfo { .. }
+            | Command::GetPipeResourceLayout { .. }
+            | Command::BeginFrame { .. }
+            | Command::DecodeMacroblock { .. }
+            | Command::DecodeBitstream { .. }
+            | Command::EncodeBitstream { .. }
+            | Command::EndFrame { .. }
+            | Command::CreateObject { .. }
+            | Command::DestroyObject { .. }
+            | Command::CreateSubCtx { .. }
+            | Command::DestroySubCtx { .. }
+            | Command::SetSubCtx { .. }
+            | Command::PipeResourceCreate { .. }
+            | Command::PipeResourceSetType { .. }
+            | Command::CreateVideoCodec { .. }
+            | Command::DestroyVideoCodec { .. }
+            | Command::CreateVideoBuffer { .. }
+            | Command::DestroyVideoBuffer { .. }
+            | Command::LinkShader { .. }
+            | Command::SendStringMarker { .. }
+            | Command::SetDebugFlags { .. }
+            | Command::Nop { .. } => {}
+        }
+    }
+
+    /// A retained state command as a rebuild can run it, or `None` for a framebuffer left with no
+    /// surface at all: that is a command the renderer refuses, and a fresh context has none.
+    ///
+    /// Always written again from what it decodes to, not only when a slot was emptied: the two
+    /// are the same dwords (`encode`'s contract), and one path is one thing to be wrong.
+    pub fn state(&mut self, at: &Retained) -> Option<Vec<u32>> {
+        let mut wire = Vec::new();
+        for framed in at.chunks.iter().flat_map(|c| Batch::new(c)) {
+            // Framed once already, when it was accepted.
+            let mut cmd = framed.expect("a retained command decodes as it did when it ran").cmd;
+            self.keep(&mut cmd);
+            if let Command::SetFramebufferState { zsurf: None, cbufs } = &cmd
+                && cbufs.iter().all(Option::is_none)
+            {
+                continue;
+            }
+            encode(&cmd, &mut wire);
+        }
+        (!wire.is_empty()).then_some(wire)
+    }
+
+    /// Whether every resource a retained video create names is alive. A codec names none; a
+    /// decode target is made over its planes, and is no target with one of them gone.
+    pub fn video(&mut self, at: &Retained) -> bool {
+        at.chunks.iter().flat_map(|c| Batch::new(c)).all(|framed| match framed.map(|f| f.cmd) {
+            Ok(Command::CreateVideoBuffer(target)) => {
+                target.planes.iter().all(|p| (self.resource)(*p))
+            }
+            _ => true,
+        })
+    }
 }
 
 /// What one context has retained: creates, current-state slots, and the dwords behind them.

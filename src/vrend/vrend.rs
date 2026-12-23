@@ -35,6 +35,7 @@ use crate::guest_mem::{Iov, PixelSource};
 use crate::ids::{BlobId, ClientFenceId, ContextId, FenceId, ResourceHandle, RingIdx};
 use crate::renderer::ClassicCtx;
 use crate::surface;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -647,7 +648,7 @@ impl Vrend {
         let Vrend { contexts, resources, .. } = self;
         for (&id, ctx) in contexts.iter() {
             c += ctx.journal_census();
-            for wire in resources.preamble(id, guest) {
+            for wire in resources.preamble(id, guest, HashSet::new()) {
                 c.add_wire(wire.len(), true);
             }
         }
@@ -681,10 +682,10 @@ impl Vrend {
         // method could not hold both.
         let Vrend { contexts, resources, .. } = self;
         let ctx = contexts.get(&id)?;
-        let alive: std::collections::HashSet<ResourceHandle> =
-            resources.sync().keys().copied().collect();
+        let alive: HashSet<ResourceHandle> = resources.sync().keys().copied().collect();
         let held = |h: ResourceHandle| alive.contains(&h);
-        Some(crate::vrend::journal::serialize(&ctx.journal(held, resources.preamble(id, guest))))
+        let entries = ctx.journal(held, |named| resources.preamble(id, guest, named));
+        Some(crate::vrend::journal::serialize(&entries))
     }
 
     /// Each live context's journal: how many bytes it exports, and how many entries those bytes

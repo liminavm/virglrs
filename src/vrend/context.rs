@@ -46,7 +46,7 @@ use crate::ids::BlobId;
 use crate::ids::{ContextId, ResourceHandle};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -888,8 +888,8 @@ impl Objects {
         self.live.values().map(|(at, _)| at)
     }
 
-    /// The creates a rebuild needs, for the export to order against everything else: every
-    /// live object's but those over a resource the guest has freed.
+    /// The creates a rebuild needs, for the export to order against everything else, each with
+    /// the resource it is over: every live object's but those over a resource the guest has freed.
     ///
     /// The guest may free a resource while an object over it lives on. Mesa queues a view's
     /// `DESTROY_OBJECT` in a command buffer it has not flushed and drops its last reference to
@@ -900,8 +900,24 @@ impl Objects {
     pub fn rebuilt(
         &self,
         held: impl Fn(ResourceHandle) -> bool,
-    ) -> impl Iterator<Item = &Retained> {
-        self.live.values().filter(move |(_, o)| o.resource().is_none_or(&held)).map(|(at, _)| at)
+    ) -> impl Iterator<Item = (&Retained, Option<ResourceHandle>)> {
+        self.live
+            .values()
+            .map(|(at, o)| (at, o.resource()))
+            .filter(move |(_, over)| over.is_none_or(&held))
+    }
+
+    /// Whether a rebuild makes the object under `handle`, and before a command accepted at `seq`.
+    ///
+    /// The position matters because a handle outlives its object: destroyed while bound, it is
+    /// free for the guest's next create, and what that made is not what the older command named.
+    fn rebuilt_before(
+        &self,
+        handle: ObjectHandle,
+        seq: Seq,
+        held: impl Fn(ResourceHandle) -> bool,
+    ) -> bool {
+        self.live.get(&handle).is_some_and(|(at, o)| at.seq < seq && o.resource().is_none_or(held))
     }
 
     /// The objects, to release at teardown. Consumes the retained creates with them.
@@ -2042,7 +2058,9 @@ impl Context {
                 c.add(at, false);
             }
             for (i, u) in sub.units.iter().enumerate() {
-                if let Some(wire) = ShaderStage::from_wire(i as u32).and_then(|s| u.rebuild(s)) {
+                if let Some(wire) =
+                    ShaderStage::from_wire(i as u32).and_then(|s| u.rebuild(s, |_| true))
+                {
                     c.add_wire(wire.len(), false);
                 }
             }
@@ -2066,64 +2084,92 @@ impl Context {
 
     /// Everything this context retained, in the order a rebuild must replay it.
     ///
-    /// `typed` supplies the `PIPE_RESOURCE_SET_TYPE` of each live blob, which lives on the
-    /// resource table rather than here: one table serves every context, so a context cannot walk
+    /// `held` is the resource table's answer to whether a resource is alive, and `typed` supplies
+    /// the `PIPE_RESOURCE_SET_TYPE` of each live blob, for the resources the context has attached
+    /// and those the entries here name: one table serves every context, so a context cannot walk
     /// it alone.
-    pub fn journal<'a>(
+    ///
+    /// Nothing exported names a resource that is not `held`, or an object that is not exported
+    /// ahead of it. The guest may free either while something here still names it, and the rebuild
+    /// has nothing to put under the handle: see [`journal::Named`].
+    pub fn journal<'a, T: Iterator<Item = &'a Vec<u32>>>(
         &'a self,
-        held: impl Fn(ResourceHandle) -> bool + Copy + 'a,
-        typed: impl Iterator<Item = &'a Vec<u32>>,
+        held: impl Fn(ResourceHandle) -> bool,
+        typed: impl FnOnce(HashSet<ResourceHandle>) -> T,
     ) -> Vec<Entry<'a>> {
-        let subs = self.subs.iter().flat_map(move |(id, sub)| {
+        let mut entries = Vec::new();
+        // Every resource an entry names. A context may have detached one that a view of its own
+        // is still over, and what typed it is owed all the same.
+        let mut named = HashSet::new();
+        let mut name = |h: ResourceHandle| {
+            let there = held(h);
+            if there {
+                named.insert(h);
+            }
+            there
+        };
+        for (id, sub) in self.subs.iter() {
+            let mut feed = |seq: Seq, chunks: Cow<'a, [Vec<u32>]>| {
+                entries.push(Entry { seq, step: Step::Feed { sub: id.0, chunks } });
+            };
+            for (at, over) in sub.objects.rebuilt(&held) {
+                over.map(&mut name);
+                feed(at.seq, Cow::Borrowed(&at.chunks));
+            }
+            for at in sub.state.values() {
+                let mut names = journal::Named {
+                    resource: &mut name,
+                    object: &|h| sub.objects.rebuilt_before(h, at.seq, &held),
+                };
+                if let Some(wire) = names.state(at) {
+                    feed(at.seq, Cow::Owned(vec![wire]));
+                }
+            }
+            for (i, u) in sub.units.iter().enumerate() {
+                let there = |h| sub.objects.rebuilt_before(h, u.touched(), &held);
+                let wire = ShaderStage::from_wire(i as u32).and_then(|s| u.rebuild(s, there));
+                if let Some(wire) = wire {
+                    feed(u.touched(), Cow::Owned(vec![wire]));
+                }
+            }
+            for (i, b) in sub.shaders.iter().enumerate() {
+                if let Some((b, stage)) = b.as_ref().zip(ShaderStage::from_wire(i as u32)) {
+                    b.rebuild(stage).into_iter().for_each(|(seq, chunks)| feed(seq, chunks));
+                }
+            }
             // Sub-context 0 is never created: a fresh context already has it, and asking for it
             // again would be asking the rebuild to do what it has already done.
-            let create = (sub.created_at != Seq::default())
-                .then_some(Entry { seq: sub.created_at, step: Step::CreateSub(id.0) });
-            let objects = sub.objects.rebuilt(held).map(move |at| Entry {
-                seq: at.seq,
-                step: Step::Feed { sub: id.0, chunks: Cow::Borrowed(&at.chunks) },
-            });
-            let state = sub.state.values().map(move |at| Entry {
-                seq: at.seq,
-                step: Step::Feed { sub: id.0, chunks: Cow::Borrowed(&at.chunks) },
-            });
-            let units = sub.units.iter().enumerate().filter_map(move |(i, u)| {
-                let wire = u.rebuild(ShaderStage::from_wire(i as u32)?)?;
-                Some(Entry {
-                    seq: u.touched(),
-                    step: Step::Feed { sub: id.0, chunks: Cow::Owned(vec![wire]) },
-                })
-            });
-            let shaders = sub.shaders.iter().enumerate().flat_map(move |(i, b)| {
-                let rebuilt = b.as_ref().zip(ShaderStage::from_wire(i as u32));
-                rebuilt
-                    .into_iter()
-                    .flat_map(|(b, stage)| b.rebuild(stage))
-                    .map(move |(seq, chunks)| Entry { seq, step: Step::Feed { sub: id.0, chunks } })
-            });
-            create.into_iter().chain(objects).chain(state).chain(units).chain(shaders)
-        });
+            if sub.created_at != Seq::default() {
+                entries.push(Entry { seq: sub.created_at, step: Step::CreateSub(id.0) });
+            }
+        }
         // Codecs and decode targets belong to the context, not to a sub-context, so they are fed
         // on whichever one is current -- any of them will do. Without them a restored context is
         // asked to begin a frame on a decode target it does not have, and poisons itself for a
         // command the guest was never told to stop sending.
-        let video = self.video.retained().map(|at| Entry {
-            seq: at.seq,
-            step: Step::Feed { sub: self.subs.id().0, chunks: Cow::Borrowed(&at.chunks) },
-        });
+        for at in self.video.retained() {
+            let mut names = journal::Named { resource: &mut name, object: &|_| false };
+            if names.video(at) {
+                let chunks = Cow::Borrowed(at.chunks.as_slice());
+                entries.push(Entry {
+                    seq: at.seq,
+                    step: Step::Feed { sub: self.subs.id().0, chunks },
+                });
+            }
+        }
         // A resource's type is not a sub-context's business -- it is filed under the one the
         // command arrived on, which is the current one at that point in the order anyway.
         // Ahead of everything: a blob's type has to be set before any view or surface over it is
         // made, and one blob's type has no order against another's. Seq zero is before every
         // recorded command, which start at one.
-        let types = typed.map(|wire| Entry {
+        entries.extend(typed(named).map(|wire| Entry {
             seq: Seq::default(),
             step: Step::Feed {
                 sub: self.subs.id().0,
                 chunks: Cow::Borrowed(std::slice::from_ref(wire)),
             },
-        });
-        order(subs.chain(video).chain(types))
+        }));
+        order(entries.into_iter())
     }
 
     /// `vrend_renderer_pipe_resource_create`: build a resource the command stream describes and
