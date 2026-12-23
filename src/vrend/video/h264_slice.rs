@@ -953,6 +953,94 @@ mod tests {
         assert_eq!(h.data_bit_offset, 46);
     }
 
+    /// Every count and index the guest writes in a slice header is held to what the standard allows
+    /// before anything is sized or indexed by it.
+    #[test]
+    fn a_slice_header_past_its_limits_is_refused() {
+        #[derive(Clone, Copy, Default)]
+        struct Say {
+            l0: u32,
+            idc: u32,
+            modifications: usize,
+            denom: u32,
+            weight: i32,
+            operation: u32,
+            operations: usize,
+            cabac: u32,
+            qp: i32,
+            deblocking: u32,
+            groups: u32,
+        }
+        let read = |say: Say| {
+            let mut d = desc();
+            d.frame_mbs_only = true;
+            d.pic_order_cnt_type = 2;
+            d.weighted_pred = true;
+            d.entropy_coding_mode = true;
+            d.deblocking_filter_control_present = true;
+            d.num_slice_groups_minus1 = say.groups as _;
+            let mut w = Writer::new(Escape::Rbsp);
+            w.u(8, 0x41);
+            w.ue(0);
+            w.ue(5); // P
+            w.ue(0);
+            w.u(4, 3);
+            w.u(1, 1);
+            w.ue(say.l0);
+            w.u(1, 1); // modifications of l0
+            for _ in 0..say.modifications {
+                w.ue(0);
+                w.ue(1);
+            }
+            if say.idc != 0 {
+                w.ue(say.idc);
+            }
+            w.ue(3);
+            w.ue(say.denom);
+            for _ in 0..=say.l0.min(31) {
+                w.u(1, 1);
+                w.se(say.weight);
+                w.se(0);
+            }
+            w.u(1, 1); // memory management operations
+            for _ in 0..say.operations {
+                w.ue(5);
+            }
+            if say.operation != 0 {
+                w.ue(say.operation);
+            }
+            w.ue(0);
+            w.ue(say.cabac);
+            w.se(say.qp);
+            w.ue(say.deblocking);
+            w.se(1);
+            w.se(-1);
+            w.align();
+            read_header(&w.finish(), &d)
+        };
+        let ok = Say::default();
+        let h = read(Say { l0: 31, modifications: 33, denom: 7, operations: 66, cabac: 2, ..ok });
+        assert_eq!(
+            h.unwrap().slice_alpha_c0_offset_div2,
+            1,
+            "all at their limits, read to the end"
+        );
+        let refused = |say, what| {
+            assert_eq!(read(say).err(), Some(Refused::OutOfRange(what)));
+        };
+        refused(Say { l0: 32, ..ok }, "l0 count");
+        refused(Say { idc: 4, ..ok }, "modification_of_pic_nums_idc");
+        refused(Say { modifications: 34, ..ok }, "the number of list modifications");
+        refused(Say { denom: 8, ..ok }, "luma_log2_weight_denom");
+        refused(Say { weight: 40_000, ..ok }, "a prediction weight");
+        refused(Say { operation: 7, ..ok }, "memory_management_control_operation");
+        refused(Say { operations: 67, ..ok }, "the number of memory management operations");
+        refused(Say { cabac: 3, ..ok }, "cabac_init_idc");
+        refused(Say { qp: 200, ..ok }, "slice_qp_delta");
+        refused(Say { deblocking: 3, ..ok }, "deblocking idc");
+        assert_eq!(read(Say { groups: 1, ..ok }).err(), Some(Refused::Unsupported("slice groups")));
+    }
+
     /// A header that holds an emulation-prevention byte reports the same offset as its RBSP:
     /// VA-API counts the slice data's position without the escapes.
     #[test]

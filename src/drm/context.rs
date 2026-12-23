@@ -329,6 +329,16 @@ mod tests {
         let mut bad = req(1, 9, 0);
         bad[4..8].copy_from_slice(&12u32.to_le_bytes());
         assert_eq!(c.submit(&bad), Err(Refused::RequestLength(12)));
+        // Shorter than its own header: with a length of zero the same request would run for ever.
+        for len in [0, 8] {
+            let mut short = req(1, 9, 0);
+            short[4..8].copy_from_slice(&u32::to_le_bytes(len));
+            assert_eq!(c.submit(&short), Err(Refused::RequestLength(len)));
+        }
+        let mut uneven = req(1, 9, 0);
+        uneven.extend([0u8; 8]);
+        uneven[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(c.submit(&uneven), Err(Refused::RequestLength(20)));
         assert_eq!(c.submit(&req(1, 9, 4)), Err(Refused::ResponseOffset(4)));
         let mut long = req(1, 9, 0);
         long[4..8].copy_from_slice(&32u32.to_le_bytes());
