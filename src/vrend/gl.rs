@@ -574,6 +574,9 @@ pub struct Gl {
     api: Api,
     /// Which bounded read entry points this driver serves.
     robust: RobustReads,
+    /// What a test has the driver say of a reset, which no test can make it do.
+    #[cfg(test)]
+    pub reset: std::cell::Cell<GLenum>,
 }
 
 /// The bounded spellings of the reads -- `glReadnPixels*`, `glGetnTexImage*` -- that this driver
@@ -611,7 +614,13 @@ impl Gl {
     /// A table with no bounded reads chosen: [`Gl::reading`] picks them once the features are
     /// probed, which they cannot be before there is a `Gl` to ask.
     pub fn new(t: Procs, api: Api) -> Gl {
-        Gl { t, api, robust: RobustReads::Unbounded }
+        Gl {
+            t,
+            api,
+            robust: RobustReads::Unbounded,
+            #[cfg(test)]
+            reset: std::cell::Cell::new(GL_NO_ERROR),
+        }
     }
 
     /// The API this table was resolved for.
@@ -659,6 +668,10 @@ impl Gl {
     /// it did not, or when the driver cannot say. Only a context created to lose itself on reset
     /// is ever told (see [`super::egl::Winsys::create_context`]).
     pub fn reset_status(&self) -> GLenum {
+        #[cfg(test)]
+        if self.reset.get() != GL_NO_ERROR {
+            return self.reset.get();
+        }
         match self.t.try_glGetGraphicsResetStatus() {
             // SAFETY: takes nothing and returns an enum.
             Some(f) => unsafe { f() },

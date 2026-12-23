@@ -4798,6 +4798,56 @@ mod tests {
         v.context_destroy(ctx, &NoGuest);
     }
 
+    /// A guest that hung the GPU is refused from then on: served again, it would hang it again,
+    /// for every application on the host. One that did nothing is not.
+    #[test]
+    fn a_context_the_driver_reset_is_refused_from_then_on() {
+        use crate::vrend::encode::encode;
+        use crate::vrend::proto::{Command, ObjectType};
+        let _display = crate::vrend::one_display_at_a_time();
+        struct Discard;
+        impl crate::fence::FenceSink for Discard {
+            fn context_fence(&mut self, _: ContextId, _: RingIdx, _: FenceId) {}
+            fn present_fence(&mut self, _: FenceId) {}
+
+            fn global_fence(&mut self, _: ClientFenceId) {}
+        }
+        let retire = crate::fence::Retirement::start(
+            Box::new(Discard),
+            crate::vrend::debug::Switches::default(),
+        );
+        let mut v = Vrend::new(
+            Config::default(),
+            &crate::budget::Budget::with_cap(None, false),
+            retire.handle(),
+            None,
+            crate::vrend::resource::Condemned::default(),
+            crate::vrend::debug::Traces::default(),
+            crate::vrend::debug::Switches::default(),
+        )
+        .expect("vrend comes up");
+        let of = |n| ClassicCtx::for_test(ContextId::new(n).expect("a context id"));
+        let (hung, other) = (of(1), of(2));
+        v.context_create(hung, &NoGuest).expect("a context");
+        v.context_create(other, &NoGuest).expect("a context");
+        // Destroying a handle nothing holds runs, and touches nothing.
+        let mut wire = Vec::new();
+        let handle = ObjectHandle::new(9).expect("non-zero");
+        encode(&Command::DestroyObject { kind: ObjectType::SamplerView, handle }, &mut wire);
+        let ran = |v: &mut Vrend, ctx| {
+            v.submit(ctx, &wire, &NoGuest).expect("the context is here").is_ok()
+        };
+
+        assert!(ran(&mut v, hung));
+        v.gl.reset.set(super::super::gl::gles::GL_GUILTY_CONTEXT_RESET);
+        assert!(!ran(&mut v, hung), "the batch the driver reset it in");
+        v.gl.reset.set(super::super::gl::gles::GL_NO_ERROR);
+        assert!(!ran(&mut v, hung), "and every one after it");
+        assert!(ran(&mut v, other), "another context goes on");
+        v.context_destroy(hung, &NoGuest);
+        v.context_destroy(other, &NoGuest);
+    }
+
     /// A command a rebuild drops leaves nothing behind for the guest's first live submit to
     /// answer for: not the fault, and not a GL error it left in the context's GL queue. Either
     /// would refuse every batch the guest sends after the restore.

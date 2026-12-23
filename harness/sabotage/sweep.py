@@ -6257,6 +6257,13 @@ SABOTAGES = [
         '',
         'what_a_kept_entry_names_comes_back_with_its_memory_bound',
     ),
+    (
+        'a context the driver reset for hanging the GPU goes on',
+        'src/vrend/context.rs',
+        '        if status != GL_NO_ERROR {\n            return self.poison(host.ctx, Fault::Reset { status });\n        }\n',
+        '        let _ = status;\n',
+        'a_context_the_driver_reset_is_refused_from_then_on',
+    ),
 ]
 
 # Not here, and deliberately: "the ring loop never calls `wait_ring.changed()` after advancing the
