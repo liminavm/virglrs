@@ -920,6 +920,7 @@ mod tests {
             crate::ids::ContextId::new(1).unwrap(),
             backend.rings,
             retirement.handle(),
+            budget.threads(),
         )
         .unwrap();
         let mut ctx = Context::new("t".into(), Box::new(backend), Some(timelines));

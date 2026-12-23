@@ -41,6 +41,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::ids::ContextId;
+use crate::threads::Threads;
 
 use super::proto::types::VkRingStatusFlagBitsMESA;
 use super::ring::RingControl;
@@ -89,7 +90,7 @@ impl Monitor {
     ///
     /// `period_us` is the guest's number and is never zero -- a zero period is a guest error, and
     /// is refused by the handler before it gets here.
-    pub fn start(ctx: ContextId, period_us: u32) -> Monitor {
+    pub fn start(ctx: ContextId, period_us: u32, threads: &Threads) -> std::io::Result<Monitor> {
         assert!(period_us > 0, "a zero reporting period is refused at the boundary, not here");
         let shared = Arc::new(Shared {
             rings: Mutex::new(Vec::new()),
@@ -99,12 +100,9 @@ impl Monitor {
         });
         let thread = {
             let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name(format!("virglrs-ringmon-{}", ctx))
-                .spawn(move || run(ctx, &shared))
-                .expect("the host can start a ring monitor thread")
+            threads.start(format!("virglrs-ringmon-{}", ctx), move || run(ctx, &shared))?
         };
-        Monitor { shared, thread: Some(thread) }
+        Ok(Monitor { shared, thread: Some(thread) })
     }
 
     /// Stamp this ring from now on, and hear from us at least this often.
@@ -295,7 +293,7 @@ mod tests {
     #[test]
     fn a_watched_ring_gets_the_alive_bit() {
         let (map, status) = word();
-        let m = Monitor::start(ctx(), 1_000);
+        let m = Monitor::start(ctx(), 1_000, &Threads::default()).expect("a thread");
         m.watch(&status, 1_000);
         until("the alive bit", || alive(&map));
     }
@@ -307,7 +305,7 @@ mod tests {
     #[test]
     fn a_dropped_ring_leaves_the_registry_without_being_told() {
         let (_map, status) = word();
-        let m = Monitor::start(ctx(), 1_000);
+        let m = Monitor::start(ctx(), 1_000, &Threads::default()).expect("a thread");
         m.watch(&status, 1_000);
         assert_eq!(m.watched(), 1, "registered");
         drop(status);
@@ -321,7 +319,7 @@ mod tests {
     fn a_shorter_period_wakes_the_sleeping_thread() {
         let (map, status) = word();
         // Long enough that a thread which failed to wake would blow the deadline in `until`.
-        let m = Monitor::start(ctx(), 30_000_000);
+        let m = Monitor::start(ctx(), 30_000_000, &Threads::default()).expect("a thread");
         m.watch(&status, 30_000_000);
         // Clear what the first pass stamped, so what is measured is a stamp after the change.
         until("the first stamp", || alive(&map));
@@ -336,7 +334,7 @@ mod tests {
     #[test]
     fn dropping_the_monitor_stops_the_thread() {
         let (map, status) = word();
-        let m = Monitor::start(ctx(), 1_000);
+        let m = Monitor::start(ctx(), 1_000, &Threads::default()).expect("a thread");
         m.watch(&status, 1_000);
         until("the first stamp", || alive(&map));
         drop(m);

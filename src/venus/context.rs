@@ -30,6 +30,7 @@ use super::driver::{GroupHandle, ShaderBindingTables};
 use super::journal::{self, Journal, Owner, Recording, Seq};
 use super::monitor::Monitor;
 use super::objects::{ObjectKey, Shared};
+use super::poison::Poison;
 use super::proto::serialize::{COMMAND_TYPES, Commands, vn_command_name, vn_dispatch_command};
 use super::proto::types::{
     VkAccelerationStructureBuildGeometryInfoKHR, VkClearRect, VkCommandBuffer,
@@ -243,7 +244,7 @@ pub struct Context {
     /// stream goes bad, and it must be able to do that without waiting for a lock -- the C's
     /// `vkr_context_on_ring_fatal` is a plain `vkr_context_set_fatal` for the same reason. One
     /// flag with many keys to it, never a copy per holder.
-    fatal: Arc<AtomicBool>,
+    fatal: Arc<Poison>,
     objects: Shared,
     /// A witness per allocation this context has exported, by the key it was exported under.
     ///
@@ -481,7 +482,7 @@ impl Context {
     pub fn new(key: ContextKey, budget: &Arc<Budget>, name: String) -> Context {
         Context {
             key,
-            fatal: Arc::new(AtomicBool::new(false)),
+            fatal: Arc::default(),
             objects: Shared::new(),
             exports: BTreeMap::new(),
             driver: Driver::new(Account::open(budget, key, name)),
@@ -499,7 +500,7 @@ impl Context {
     }
 
     pub fn fatal(&self) -> bool {
-        self.fatal.load(Ordering::Acquire)
+        self.fatal.is_set()
     }
 
     /// A share of the poison flag, for a ring thread that must be able to set it.
@@ -507,7 +508,7 @@ impl Context {
     /// One flag with many keys, never a copy per holder: a ring that dies takes its whole context
     /// with it, which is what the C's `vkr_context_on_ring_fatal` does. A thread can set it
     /// without waiting for anything -- which it must, having no lock it is allowed to block on.
-    pub fn fatal_flag(&self) -> Arc<AtomicBool> {
+    pub fn fatal_flag(&self) -> Arc<Poison> {
         Arc::clone(&self.fatal)
     }
 
@@ -812,7 +813,7 @@ impl Context {
         global: &Global,
         resources: &dyn ShmResources,
     ) -> Submitted {
-        if self.fatal.load(Ordering::Acquire) {
+        if self.fatal.is_set() {
             return Submitted::Poisoned;
         }
 
@@ -820,7 +821,7 @@ impl Context {
         // context: they hold the driver mutably for as long as the loop runs.
         let id = self.id();
         let replay = self.replay.is_some();
-        let fatal = &self.fatal;
+        let poison = Arc::clone(&self.fatal);
         let mut counts = Counts::default();
         let mut h = Handlers {
             objects: &self.objects,
@@ -840,9 +841,10 @@ impl Context {
             own_wait: self.own_wait.take(),
             note: None,
             journal: &mut self.journal,
+            poison: &poison,
         };
 
-        let suspended = run_batch(&mut h, buf, fatal, &mut counts);
+        let suspended = run_batch(&mut h, buf, poison.mid_batch(), &mut counts);
         // An answer is for the wait command a resumed batch begins with, and that command takes
         // it. One still here after a batch that ran is an answer nothing asked for: the caller
         // resumed a batch that had not suspended, or from the wrong position. That is host code
@@ -857,7 +859,8 @@ impl Context {
         // Every exit from the loop is one place, so a branch that poisons and breaks cannot report
         // success on the way out. The poison check comes first: a batch that suspended *and* then
         // poisoned has nothing left to resume into.
-        if self.fatal.load(Ordering::Acquire) {
+        if self.fatal.is_set() {
+            self.fatal.set();
             return Submitted::Poisoned;
         }
         assert!(
@@ -946,7 +949,7 @@ impl Context {
                     "[virglrs] ctx {}: {ring} replayed a wait, which replay cannot serve",
                     self.id().get()
                 );
-                self.fatal.store(true, Ordering::Release);
+                self.fatal.set();
                 false
             }
         }
@@ -984,7 +987,10 @@ impl Context {
     ///
     /// `spawn` is a closure because a ring thread needs a claim on this context, and a context
     /// cannot hand out a claim on itself -- only the owner of the `Arc` can. See `Vkr::promote`.
-    pub fn start_idle_rings(&mut self, mut spawn: impl FnMut(RingId, Ring) -> RingThread) -> usize {
+    pub fn start_idle_rings(
+        &mut self,
+        mut spawn: impl FnMut(RingId, Ring) -> std::io::Result<RingThread>,
+    ) -> usize {
         // The common case by far: every batch a guest sends comes through here, and almost none
         // of them create a ring. Answering that without allocating keeps promotion off the
         // submission path's conscience.
@@ -1001,7 +1007,23 @@ impl Context {
             let Some(RingEntry { slot: RingSlot::Idle(ring), wait }) = self.rings.remove(id) else {
                 unreachable!("just filtered for idle rings, and nothing else runs meanwhile")
             };
-            self.rings.insert(*id, RingEntry { slot: RingSlot::Running(spawn(*id, ring)), wait });
+            // Held past the start, which takes the ring down with it when it fails: the guest is
+            // told on the ring it is about to wait on.
+            let control = Arc::clone(&ring.control);
+            match spawn(*id, ring) {
+                Ok(t) => {
+                    self.rings.insert(*id, RingEntry { slot: RingSlot::Running(t), wait });
+                }
+                Err(why) => {
+                    eprintln!(
+                        "{} ctx {}: no thread to read {id} with: {why}",
+                        crate::REFUSED,
+                        self.id().get(),
+                    );
+                    self.fatal.set();
+                    drop(control);
+                }
+            }
         }
         idle.len()
     }
@@ -1997,6 +2019,8 @@ pub struct Handlers<'a> {
     note: Option<Note>,
     /// Where a command that still describes live state is kept, so the context can be rebuilt.
     journal: &'a mut Journal,
+    /// The context's poison, for a ring to be told of it.
+    poison: &'a Poison,
 }
 
 /// What a handler tells the recorder about the command it just served.
@@ -3651,7 +3675,14 @@ impl Commands for Handlers<'_> {
         // A queue is owned by its device and never created, so the guest's id is registered
         // against a handle the driver merely hands back.
         let Some(info) = self.names(args.pQueueInfo) else { return };
-        let host = self.driver.device_queue(args.device, info);
+        let host = match self.driver.device_queue(args.device, info) {
+            Ok(host) => host,
+            Err(why) => {
+                eprintln!("[virglrs] ctx {}: no thread for a queue's fences: {why}", self.ctx);
+                self.reject("asked for a queue there is no thread to order the fences of");
+                return;
+            }
+        };
         self.plant(
             "vkGetDeviceQueue2",
             args.pQueue(),
@@ -3868,7 +3899,15 @@ impl Commands for Handlers<'_> {
             match self.monitor {
                 Some(m) => m.watch(&ring.control, period_us),
                 None => {
-                    let m = Monitor::start(self.ctx, period_us);
+                    let threads = self.driver.account().threads();
+                    let m = match Monitor::start(self.ctx, period_us, threads) {
+                        Ok(m) => m,
+                        Err(why) => {
+                            eprintln!("[virglrs] ctx {}: no ring monitor: {why}", self.ctx);
+                            self.reject("asked for a ring monitor there is no thread for");
+                            return;
+                        }
+                    };
                     m.watch(&ring.control, period_us);
                     *self.monitor = Some(m);
                 }
@@ -3878,6 +3917,7 @@ impl Commands for Handlers<'_> {
         // Registered idle, never started here. Promotion happens at the end of the batch, which is
         // where the caller knows whether it was replaying -- and doing it there rather than in the
         // handler is why a handler never needs to reach the renderer's locks. See `Vkr::promote`.
+        self.poison.watch(&ring.control);
         self.rings.insert(id, RingEntry::new(RingSlot::Idle(ring)));
         self.note = Some(Note::RingCreated(id));
     }
@@ -8512,6 +8552,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let device = VkDevice::forged(DEVICE);
 
@@ -9873,6 +9914,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 h.vkGetMemoryResourcePropertiesMESA($args);
                 h.rejected()
@@ -9944,6 +9986,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -10017,6 +10060,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -10129,6 +10173,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -10268,6 +10313,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -10369,6 +10415,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 h.vkGetPhysicalDeviceQueueFamilyProperties($args);
                 assert!(h.rejected().is_none(), "a served enumeration is not a refusal");
@@ -10492,6 +10539,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 h.vkGetPhysicalDeviceToolProperties($args);
                 assert!(h.rejected().is_none(), "a short answer is an answer, not a refusal");
@@ -10810,6 +10858,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let device = VkDevice::forged(DEVICE);
 
@@ -10931,6 +10980,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut args = vn_command_vkWaitSemaphores { timeout: u64::MAX, ..Default::default() };
@@ -11618,6 +11668,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         for offset in [0x21000usize, 0x22000] {
             let d = reply_at(offset, 0x100);
@@ -11676,6 +11727,7 @@ mod tests {
                 reply: &mut ctx_reply,
                 note: None,
                 journal: &mut jrnl,
+                poison: &Poison::default(),
             };
             let d = asked.map(|(o, s)| reply_at(o, s));
             h.vkSetReplyCommandStreamMESA(&mut SetReply {
@@ -11723,6 +11775,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let d = reply_at(0, 0x100);
         h.vkSetReplyCommandStreamMESA(&mut SetReply { pStream: Some(&d), ..Default::default() });
@@ -11766,6 +11819,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkCreateRingMESA(&mut Create {
             ring: 7,
@@ -11850,6 +11904,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         for ring in [low, high] {
             let mut args =
@@ -11901,6 +11956,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut first =
@@ -12010,6 +12066,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let info = VkMemoryAllocateInfo {
@@ -12084,6 +12141,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let mut args =
             Create { ring: 1, pCreateInfo: Some(Decoded::planted(&info)), ..Default::default() };
@@ -12125,6 +12183,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let mut args = Create { ring: 1, pCreateInfo: None, ..Default::default() };
         h.vkCreateRingMESA(&mut args);
@@ -12167,6 +12226,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let mut args = Create { ring: 0, pCreateInfo: None, ..Default::default() };
         h.vkCreateRingMESA(&mut args);
@@ -12370,6 +12430,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         for why in ["the first enumeration", "asking again under the same names"] {
@@ -12462,6 +12523,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         enumerate_as(&mut h, &objects, INSTANCE, &IDS);
@@ -12573,6 +12635,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         ask(&mut h, &objects, ID);
@@ -12709,6 +12772,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceFeatures2(&mut args);
         assert!(h.rejected().is_none(), "a query this driver can answer is not refused");
@@ -12834,6 +12898,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceMemoryProperties2(&mut args);
         assert!(h.rejected().is_none(), "answering a fair question is not a poisoned ring");
@@ -12913,6 +12978,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceProperties(&mut args);
         assert!(h.rejected().is_none());
@@ -12966,6 +13032,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceProperties2(&mut args2);
         assert!(h.rejected().is_none());
@@ -13026,6 +13093,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkEnumerateInstanceVersion(&mut args);
         assert!(
@@ -13064,6 +13132,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkEnumerateInstanceVersion(&mut empty);
         assert!(h.rejected().is_some(), "a query with nowhere to answer is refused, not answered");
@@ -13155,6 +13224,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkEnumeratePhysicalDeviceGroups(&mut args);
         assert!(h.rejected().is_none());
@@ -13197,6 +13267,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkEnumeratePhysicalDeviceGroups(&mut args);
         assert_eq!(
@@ -13347,6 +13418,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkEnumerateDeviceExtensionProperties(&mut args);
         assert!(h.rejected().is_some(), "a layer this renderer has no way to load");
@@ -13425,6 +13497,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceQueueFamilyProperties2(&mut args);
         assert!(h.rejected().is_none());
@@ -13461,6 +13534,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceQueueFamilyProperties2(&mut args);
         assert!(h.rejected().is_none());
@@ -13521,6 +13595,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetImageDrmFormatModifierPropertiesEXT(&mut args);
 
@@ -13571,6 +13646,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceFeatures2(&mut args);
         assert!(h.rejected().is_some(), "a query with nowhere to put the answer");
@@ -13605,6 +13681,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         h.vkGetPhysicalDeviceFeatures2(&mut args);
         assert!(h.rejected().is_some(), "a query this driver does not export");
@@ -13782,6 +13859,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut w = header(VkCommandTypeEXT::VK_COMMAND_TYPE_vkCreateDevice_EXT, 0);
@@ -13867,6 +13945,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut w = header(VkCommandTypeEXT::VK_COMMAND_TYPE_vkEnumeratePhysicalDevices_EXT, 0);
@@ -14008,6 +14087,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut w = header(VkCommandTypeEXT::VK_COMMAND_TYPE_vkEnumeratePhysicalDevices_EXT, 0);
@@ -14194,6 +14274,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // Constants pushed without saying what they are. The decoder cannot make a slice of a
@@ -14361,6 +14442,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // Count: no array, and the size comes back.
@@ -14516,6 +14598,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // Only the first: GTK frees a set at a time, and the second has to survive it.
@@ -14780,6 +14863,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -14963,6 +15047,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let infos = [a_graphics_pipeline(); 3];
@@ -15096,6 +15181,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let infos = [a_graphics_pipeline(); 3];
@@ -15173,6 +15259,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut w = header(VkCommandTypeEXT::VK_COMMAND_TYPE_vkCreateFence_EXT, 0);
@@ -15243,6 +15330,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let code = [0u32; 2];
@@ -15446,6 +15534,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // There is no device, so the driver refuses the whole run -- which is the only way to
@@ -15559,6 +15648,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let infos = [a_compute_pipeline(); IDS.len()];
@@ -15651,6 +15741,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // What the generated dispatch does after a command no handler served: the shadow was never
@@ -15857,6 +15948,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let device = VkDevice::forged(DEVICE);
 
@@ -16120,6 +16212,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let info = VkCommandBufferAllocateInfo {
@@ -16325,6 +16418,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         // The pool arrives as the host handle the lookup resolved, which is what the driver is
         // keyed by. There is no device registered, so the driver call is skipped -- the object
@@ -16424,6 +16518,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut args = vn_command_vkResetDescriptorPool {
@@ -16599,6 +16694,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut args = vn_command_vkResetCommandPool {
@@ -16753,6 +16849,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let mut w = header(VkCommandTypeEXT::VK_COMMAND_TYPE_vkDestroyDevice_EXT, 0);
         w.extend_from_slice(&DEVICE.to_le_bytes());
@@ -16920,6 +17017,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let mut w = header(VkCommandTypeEXT::VK_COMMAND_TYPE_vkDestroyInstance_EXT, 0);
         w.extend_from_slice(&INSTANCE.to_le_bytes());
@@ -17014,6 +17112,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         // Driven over the wire rather than by calling the handler, because the handler is only
         // half of a destroy: the generated lifecycle hook is what tells the table an object died,
@@ -17176,6 +17275,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -17513,6 +17613,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let draws: [VkMultiDrawIndexedInfoEXT; 2] =
@@ -17662,6 +17763,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -17785,6 +17887,7 @@ mod tests {
                 reply,
                 note: None,
                 journal,
+                poison: Box::leak(Box::default()),
             }
         }
 
@@ -17942,6 +18045,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // What the decoder would have built: the guest's ids on the wire, a shadow of the same
@@ -18111,6 +18215,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         for (image, whole) in [(0x62, true), (0x61, false)] {
@@ -18285,6 +18390,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         plant_rgba_image(h.driver, VkImage::forged(0x44));
@@ -18469,6 +18575,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -18617,6 +18724,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let switches = [VkBool32(1), VkBool32(0), VkBool32(1)];
@@ -18743,6 +18851,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
         // Room for every record the indirect forms below read.
@@ -18858,6 +18967,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let compute = |flags: VkPipelineCreateFlags, base: i32| VkComputePipelineCreateInfo {
@@ -19106,6 +19216,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let compute = |h: &mut Handlers<'_>, device: u64| {
@@ -19385,6 +19496,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // One pipeline of no groups -- the count is what is recorded, not the shaders.
@@ -19617,6 +19729,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -19768,6 +19881,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let geometry = [VkAccelerationStructureGeometryKHR::default()];
@@ -19985,6 +20099,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
         // Room for every record the indirect forms below read.
@@ -20199,6 +20314,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -20363,6 +20479,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -20519,6 +20636,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -20698,6 +20816,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -20836,6 +20955,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let info = VkDescriptorUpdateTemplateCreateInfo::default();
@@ -20940,6 +21060,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -21045,6 +21166,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
         let user_defined = VkDepthClampModeEXT::VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
@@ -21153,6 +21275,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -21245,6 +21368,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -21359,6 +21483,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -21476,6 +21601,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -21602,6 +21728,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let bindings = [
@@ -21706,6 +21833,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -21799,6 +21927,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut n = 0u32;
@@ -21897,6 +22026,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut n = 0u32;
@@ -22084,6 +22214,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -22217,6 +22348,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -22361,6 +22493,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // A planted device has the one queue family.
@@ -22470,6 +22603,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -22659,6 +22793,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -22837,6 +22972,7 @@ mod tests {
                     reply: &mut ctx_reply,
                     note: None,
                     journal: &mut jrnl,
+                    poison: &Poison::default(),
                 };
                 #[allow(clippy::redundant_closure_call)]
                 (|h: &mut Handlers| $call(h))(&mut h);
@@ -23186,6 +23322,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -23426,6 +23563,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -23589,6 +23727,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut execute = |primary: VkCommandBuffer, secondaries: &[VkCommandBuffer]| {
@@ -23769,6 +23908,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
         let cb = VkCommandBuffer::forged(CB.0);
 
@@ -23992,6 +24132,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let rect = |(x, y, width, height, layers): Rect| {
@@ -24113,6 +24254,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         let mut args = vn_command_vkResetFenceResourceMESA {
@@ -24242,6 +24384,7 @@ mod tests {
                     reply: $reply,
                     note: None,
                     journal: $jrnl,
+                    poison: &Poison::default(),
                 }
             };
         }
@@ -24442,6 +24585,7 @@ mod tests {
             reply: &mut ctx_reply,
             note: None,
             journal: &mut jrnl,
+            poison: &Poison::default(),
         };
 
         // A submit is two submit infos and a fence. The fence has to arrive as itself: it is the

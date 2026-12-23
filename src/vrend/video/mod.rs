@@ -50,6 +50,7 @@ use super::resource::{self, Texture};
 use crate::budget::{Charge, Classic};
 use crate::decode::{self, PixelFormat};
 use crate::surface::Held;
+use crate::threads::Threads;
 
 /// Told about the host decoder's work, for an embedder that wants to know when the guest is
 /// decoding video at all -- limina keeps the host display awake while a guest plays one.
@@ -1148,19 +1149,28 @@ struct Worker {
 }
 
 impl Decoder {
+    /// Start the decode thread, if this is the first decode.
+    ///
+    /// Before anything is told a picture is coming: a target waiting on a decode that was never
+    /// sent would be waited for, and never land.
+    fn start(&mut self, unsettled: &pending::Unsettled, threads: &Threads) -> std::io::Result<()> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
+        let (jobs, queue) = std::sync::mpsc::sync_channel(QUEUE_DEPTH);
+        let times = unsettled.clone();
+        let observer = decode_observer();
+        let thread = threads.start("virglrs-decode".into(), move || {
+            decode_thread::<backend::Host>(queue, &times, observer.as_deref())
+        })?;
+        self.worker = Some(Worker { jobs, thread });
+        Ok(())
+    }
+
     /// Blocks while the codec's queue is full, which [`pending::enqueue`] counts.
     fn send(&mut self, job: Job, unsettled: &pending::Unsettled) {
+        let worker = self.worker.as_ref().expect("a decode is sent to a thread already started");
         self.newest = Some(Arc::clone(&job.landing));
-        let worker = self.worker.get_or_insert_with(|| {
-            let (jobs, queue) = std::sync::mpsc::sync_channel(QUEUE_DEPTH);
-            let times = unsettled.clone();
-            let observer = decode_observer();
-            let thread = std::thread::Builder::new()
-                .name("virglrs-decode".into())
-                .spawn(move || decode_thread::<backend::Host>(queue, &times, observer.as_deref()))
-                .expect("spawning a codec's decode thread");
-            Worker { jobs, thread }
-        });
         pending::enqueue(&worker.jobs, job, unsettled);
     }
 
@@ -1499,6 +1509,8 @@ struct HostDecoder<'a> {
     /// Which codec the host was asked for, for a message about the host.
     codec: &'static str,
     unsettled: &'a pending::Unsettled,
+    /// Where its decode thread comes from.
+    threads: &'a Threads,
 }
 
 impl Submit for HostDecoder<'_> {
@@ -1520,6 +1532,10 @@ impl Submit for HostDecoder<'_> {
             }
             None => None,
         };
+        if let Err(why) = self.decoder.start(self.unsettled, self.threads) {
+            eprintln!("[virglrs] video codec {handle}: {why}");
+            return Err(Refusal::HostRefusedFrame);
+        }
         let landing = pending::Landing::new();
         // Only a delivered picture is waited for. A withheld one leaves its target as it was,
         // and a unit decoded for its reference value has no target at all.
@@ -1734,9 +1750,10 @@ impl Av1 {
 impl Codec {
     /// The host's decoder for this codec's frames.
     fn host<'a>(&'a mut self, around: Around<'a>) -> HostDecoder<'a> {
-        let Around { gl, unsettled, buffers, importer, .. } = around;
+        let Around { gl, unsettled, buffers, importer, budget } = around;
+        let threads = budget.threads();
         let codec = self.kind.name();
-        HostDecoder { gl, buffers, importer, decoder: &mut self.decoder, codec, unsettled }
+        HostDecoder { gl, buffers, importer, decoder: &mut self.decoder, codec, unsettled, threads }
     }
 
     /// DECODE_BITSTREAM for AV1. See [`Av1::advance`].
@@ -1759,6 +1776,7 @@ impl Codec {
             decoder,
             codec: "AV1",
             unsettled: env.unsettled,
+            threads: env.budget.threads(),
         };
         let next = av1.advance(&mut host, handle, descriptor, (*width, *height), env.budget)?;
         let (accumulated, shape) = frame.open_on(target)?;
@@ -1780,7 +1798,15 @@ impl Codec {
             unreachable!("only an AV1 codec ends an AV1 frame");
         };
         let Around { gl, unsettled, buffers, importer, budget } = around;
-        let mut host = HostDecoder { gl, buffers, importer, decoder, codec: "AV1", unsettled };
+        let mut host = HostDecoder {
+            gl,
+            buffers,
+            importer,
+            decoder,
+            codec: "AV1",
+            unsettled,
+            threads: budget.threads(),
+        };
         av1.end(&mut host, handle, shape, tiles, buffer, budget)
     }
 }
@@ -2836,6 +2862,17 @@ mod tests {
     }
 
     const AV1_CODEC: VideoCodecHandle = VideoCodecHandle(3);
+
+    /// A codec with no thread to decode on refuses the frame before anything waits for it.
+    #[test]
+    fn a_codec_there_is_no_thread_for_has_nothing_in_flight() {
+        let mut decoder = Decoder::default();
+        let none = Threads::for_test(0);
+        decoder.start(&pending::Unsettled::default(), &none).expect_err("no thread");
+        assert!(decoder.worker.is_none() && decoder.in_flight().is_none());
+        decoder.start(&pending::Unsettled::default(), &Threads::for_test(1)).expect("a thread");
+        assert!(decoder.worker.is_some());
+    }
 
     fn test_budget() -> Classic {
         Classic::open(&crate::budget::Budget::with_cap(None, false))

@@ -56,6 +56,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::ids::ContextId;
+use crate::threads::Threads;
 use crate::venus::vkr::ContextKey;
 
 /// How the cap is configured, and what it is called.
@@ -112,6 +113,8 @@ pub struct Budget {
     /// exists: the C kept it in file-scope statics, which is precisely the shape this renderer
     /// does not have.
     heaps: Mutex<[HeapTrace; MAX_HEAPS]>,
+    /// The other thing a guest can use up. See [`crate::threads`].
+    threads: Threads,
 }
 
 /// Heaps a `VkPhysicalDeviceMemoryProperties` can describe, and so the width of the budget
@@ -400,6 +403,11 @@ impl Account {
         Ok(Charge { budget: Arc::clone(&self.budget), payer: Payer::Ctx(self.ctx), what, size })
     }
 
+    /// Where the threads this context asks for come from.
+    pub fn threads(&self) -> &Threads {
+        self.budget.threads()
+    }
+
     /// Whether a refusal should stop this context. See the module doc for why it must, by default.
     pub fn kills_context(&self) -> bool {
         self.budget.kills_context()
@@ -513,6 +521,11 @@ impl Classic {
         Classic { budget: Arc::clone(budget) }
     }
 
+    /// Where the threads classic is asked for come from.
+    pub fn threads(&self) -> &Threads {
+        self.budget.threads()
+    }
+
     /// Take `size` bytes for classic. Infallible by design -- see the type's doc.
     pub fn charge(&self, what: &'static str, size: u64) -> Charge {
         let mut ledger = self.budget.ledger.lock().expect("the budget ledger");
@@ -620,6 +633,19 @@ impl Budget {
         Budget::new(cap, soft, false, None)
     }
 
+    /// Where every thread a guest asks for comes from.
+    pub fn threads(&self) -> &Threads {
+        &self.threads
+    }
+
+    /// One with no cap on its bytes, that starts at most `threads` threads.
+    #[cfg(test)]
+    pub fn with_threads(threads: usize) -> Arc<Budget> {
+        let mut budget = Budget::with_cap(None, false);
+        Arc::get_mut(&mut budget).expect("just made").threads = Threads::for_test(threads);
+        budget
+    }
+
     /// A budget that reports on a timer, for a test that wants the sampling path taken.
     #[cfg(test)]
     fn with_census(cap: Option<u64>, every: std::time::Duration) -> Arc<Budget> {
@@ -641,6 +667,7 @@ impl Budget {
             census,
             ledger: Mutex::new(Ledger::new()),
             heaps: Mutex::new([HeapTrace::default(); MAX_HEAPS]),
+            threads: Threads::default(),
         })
     }
 

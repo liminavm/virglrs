@@ -19,6 +19,7 @@ pub mod ledger;
 pub mod monitor;
 pub mod objects;
 pub mod pipeline_cache;
+pub mod poison;
 #[cfg(target_os = "macos")]
 pub mod present_copy;
 #[allow(unsafe_code)]

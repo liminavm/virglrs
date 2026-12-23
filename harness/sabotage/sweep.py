@@ -6215,6 +6215,41 @@ SABOTAGES = [
         '',
         'the_commands_with_two_counts_deliver_both_arrays',
     ),
+    (
+        'a guest may start as many threads as it asks for',
+        'src/threads.rs',
+        '(before < self.most).then_some(place)',
+        '(before < usize::MAX).then_some(place)',
+        'a_thread_past_the_limit_is_refused_until_another_is_done',
+    ),
+    (
+        'a thread that is done keeps its place under the limit',
+        'src/threads.rs',
+        '            let _place = place;\n',
+        '            std::mem::forget(place);\n',
+        'a_thread_past_the_limit_is_refused_until_another_is_done',
+    ),
+    (
+        'a ring there is no thread for leaves its context running',
+        'src/venus/context.rs',
+        '                    self.fatal.set();\n                    drop(control);\n',
+        '                    drop(control);\n',
+        'a_ring_there_is_no_thread_for_poisons_its_context_and_says_so',
+    ),
+    (
+        'a poisoned context tells the guest on no ring but the one that died',
+        'src/venus/context.rs',
+        '        if self.fatal.is_set() {\n            self.fatal.set();\n',
+        '        if self.fatal.is_set() {\n',
+        'a_poisoned_context_tells_the_guest_on_every_ring',
+    ),
+    (
+        'a ring is made without being told of its context',
+        'src/venus/context.rs',
+        '        self.poison.watch(&ring.control);\n',
+        '',
+        'a_poisoned_context_tells_the_guest_on_every_ring',
+    ),
 ]
 
 # Not here, and deliberately: "the ring loop never calls `wait_ring.changed()` after advancing the

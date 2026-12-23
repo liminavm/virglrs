@@ -83,6 +83,7 @@ pub mod metal;
 pub mod renderer;
 pub mod stats;
 pub mod surface;
+pub mod threads;
 pub mod trace;
 pub mod venus;
 pub mod vrend;

@@ -401,8 +401,13 @@ impl Native {
         };
         #[cfg(all(target_os = "linux", feature = "drm"))]
         {
-            let timelines = timeline::Timelines::start(id, backend.rings(), self.fences.clone())
-                .map_err(|e| Refused::NoDevice(Errno::of(&e)))?;
+            let timelines = timeline::Timelines::start(
+                id,
+                backend.rings(),
+                self.fences.clone(),
+                self.budget.threads(),
+            )
+            .map_err(|e| Refused::NoDevice(Errno::of(&e)))?;
             Ok(context::Context::new(name, backend, Some(timelines)))
         }
         #[cfg(not(all(target_os = "linux", feature = "drm")))]

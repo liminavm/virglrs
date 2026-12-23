@@ -16,6 +16,7 @@
 
 use crate::fence::Handle;
 use crate::ids::{ContextId, FenceId, RingIdx};
+use crate::threads::Threads;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -46,7 +47,12 @@ pub struct Timelines {
 
 impl Timelines {
     /// Start the waiter for `ctx`'s `rings` hardware rings.
-    pub fn start(ctx: ContextId, rings: u32, fences: Handle) -> std::io::Result<Timelines> {
+    pub fn start(
+        ctx: ContextId,
+        rings: u32,
+        fences: Handle,
+        threads: &Threads,
+    ) -> std::io::Result<Timelines> {
         let (wake, woken) = UnixStream::pair()?;
         // Neither end blocks: the thread drains until there is nothing left, and a wake-up sent
         // to a full socket, which may be sent under the lock the thread needs before it drains
@@ -57,7 +63,7 @@ impl Timelines {
             rings: (0..rings).map(|_| VecDeque::new()).collect(),
             stop: false,
         }));
-        let thread = std::thread::Builder::new().name(format!("virglrs-nctx-{ctx}")).spawn({
+        let thread = threads.start(format!("virglrs-nctx-{ctx}"), {
             let state = Arc::clone(&state);
             let fences = fences.clone();
             move || wait(ctx, &state, &fences, woken)
@@ -174,7 +180,9 @@ mod tests {
             Box::new(Recorder(tx)),
             crate::vrend::debug::Switches::default(),
         );
-        let t = Timelines::start(ContextId::new(1).unwrap(), rings, r.handle()).unwrap();
+        let t =
+            Timelines::start(ContextId::new(1).unwrap(), rings, r.handle(), &Threads::default())
+                .unwrap();
         (r, t, rx)
     }
 

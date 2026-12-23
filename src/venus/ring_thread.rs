@@ -46,15 +46,18 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::ids::{ContextId, RingId};
+use crate::threads::Threads;
 
 use super::driver::{Answered, DriverWait};
+use super::poison::Poison;
 use super::proto::types::VkRingStatusFlagBitsMESA;
 use super::ring::{ReplyStream, Ring, RingControl};
 
 /// The IDLE bit, as the guest reads it: "this ring is asleep, ring the doorbell".
 const STATUS_IDLE: u32 = VkRingStatusFlagBitsMESA::VK_RING_STATUS_IDLE_BIT_MESA.0 as u32;
 /// The FATAL bit: "this ring is dead, stop feeding it".
-const STATUS_FATAL: u32 = VkRingStatusFlagBitsMESA::VK_RING_STATUS_FATAL_BIT_MESA.0 as u32;
+pub(super) const STATUS_FATAL: u32 =
+    VkRingStatusFlagBitsMESA::VK_RING_STATUS_FATAL_BIT_MESA.0 as u32;
 
 /// How a batch handed to the seam turned out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +201,7 @@ pub struct RingWaiter {
     control: Arc<RingControl>,
     park: Arc<Park>,
     wait_ring: Arc<WaitRing>,
-    fatal: Arc<AtomicBool>,
+    fatal: Arc<Poison>,
 }
 
 /// How long a ring wait may block before the log names it, in ms.
@@ -235,7 +238,7 @@ impl RingWaiter {
     /// What the wait's predicate found, asked under the wait-ring lock and acted on after it.
     /// `None` is "nothing yet". What each stall means is the caller's to say; see [`Stop`].
     fn check(&self) -> Option<Stop> {
-        if self.fatal.load(Ordering::Acquire) {
+        if self.fatal.is_set() {
             return Some(Stop::Fatal);
         }
         if seqno_ge(self.control.head(), self.seqno) {
@@ -347,8 +350,7 @@ impl RingWaiter {
     /// Kill the ring and the context with it. The guest is told through the status word, because
     /// a wait that ends this way has no reply to carry the news.
     fn die(&self) {
-        self.control.set_bits(STATUS_FATAL);
-        self.fatal.store(true, Ordering::Release);
+        self.fatal.set();
         self.wait_ring.changed();
     }
 }
@@ -450,7 +452,7 @@ impl RingThread {
         ctx: ContextId,
         seqno: u32,
         wait_ring: Arc<WaitRing>,
-        fatal: Arc<AtomicBool>,
+        fatal: Arc<Poison>,
     ) -> RingWaiter {
         RingWaiter {
             ctx,
@@ -472,7 +474,7 @@ impl RingThread {
         ctx: ContextId,
         seqno: u32,
         wait_ring: Arc<WaitRing>,
-        fatal: Arc<AtomicBool>,
+        fatal: Arc<Poison>,
     ) -> BarrierWaiter {
         BarrierWaiter { inner: self.waiter(ctx, seqno, wait_ring, fatal) }
     }
@@ -592,6 +594,9 @@ impl WaitRing {
 
 /// Start a thread draining `ring`.
 ///
+/// `Err` is a thread there was none of, and then the ring is gone with it: the caller poisons the
+/// context, for a ring nothing reads is a guest waiting for ever.
+///
 /// `fatal` is the context's poison, shared rather than copied: a ring whose stream goes bad takes
 /// the whole context down with it, which is what the C's `vkr_context_on_ring_fatal` does. The
 /// thread can set it without waiting for anything, which it must be able to do -- it has nowhere
@@ -600,9 +605,10 @@ pub fn spawn(
     id: RingId,
     ring: Ring,
     dispatch: Arc<dyn Dispatch>,
-    fatal: Arc<AtomicBool>,
+    fatal: Arc<Poison>,
     wait_ring: Arc<WaitRing>,
-) -> RingThread {
+    threads: &Threads,
+) -> std::io::Result<RingThread> {
     // The seqno the ring was carrying while it was idle comes along. A
     // `vkSubmitVirtqueueSeqnoMESA` may legitimately arrive in the same batch that created the
     // ring, before there was a thread to tell -- and it is state, not an edge, so dropping it
@@ -617,13 +623,12 @@ pub fn spawn(
     let thread = {
         let park = Arc::clone(&park);
         let started = Arc::clone(&started);
-        std::thread::Builder::new()
-            .name(format!("virglrs-ring-{id}"))
-            .spawn(move || run(id, ring, &park, &started, dispatch.as_ref(), &fatal, &wait_ring))
-            .expect("the host can start a ring thread")
+        threads.start(format!("virglrs-ring-{id}"), move || {
+            run(id, ring, &park, &started, dispatch.as_ref(), &fatal, &wait_ring)
+        })?
     };
 
-    RingThread { id, park, control, started, thread: Some(thread) }
+    Ok(RingThread { id, park, control, started, thread: Some(thread) })
 }
 
 /// The loop itself. Returns the ring body so a stop can hand it back.
@@ -633,7 +638,7 @@ fn run(
     park: &Park,
     started: &AtomicBool,
     dispatch: &dyn Dispatch,
-    fatal: &AtomicBool,
+    fatal: &Poison,
     wait_ring: &WaitRing,
 ) -> Ring {
     // Where we have read up to. Free-running, like the guest's tail: both wrap at 32 bits and only
@@ -671,7 +676,7 @@ fn run(
                     "[virglrs] {id}: guest wrote {available} bytes into a {}-byte ring",
                     ring.layout.buffer.size()
                 );
-                die(&ring, fatal, wait_ring);
+                die(fatal, wait_ring);
                 break;
             }
         }
@@ -732,10 +737,8 @@ fn run(
                 last_work = Instant::now();
                 iter = 0;
             }
-            Verdict::Poisoned => {
-                ring.set_status_bits(STATUS_FATAL);
-                break;
-            }
+            // Whoever poisoned the context told the guest, on this ring as on every other.
+            Verdict::Poisoned => break,
         }
     }
 
@@ -778,10 +781,9 @@ fn wait_virtqueue_seqno(
     !started.load(Ordering::Acquire)
 }
 
-/// Tell the guest the ring is dead, and poison the context with it.
-fn die(ring: &Ring, fatal: &AtomicBool, wait_ring: &WaitRing) {
-    ring.set_status_bits(STATUS_FATAL);
-    fatal.store(true, Ordering::Release);
+/// Poison the context this ring belongs to, which tells the guest on every ring it has.
+fn die(fatal: &Poison, wait_ring: &WaitRing) {
+    fatal.set();
     // A `vkWaitRingSeqnoMESA` on this ring is waiting for a head that will never move again. Its
     // predicate reads the poison, but only when something wakes it to look -- this is the C's
     // `vkr_context_on_ring_fatal` signalling `wait_ring`, and for the same reason.
@@ -932,10 +934,13 @@ mod tests {
         }
     }
 
-    fn spawn_with(rec: Arc<Recorder>, r: Ring) -> (RingThread, Arc<AtomicBool>, Arc<WaitRing>) {
-        let fatal = Arc::new(AtomicBool::new(false));
+    fn spawn_with(rec: Arc<Recorder>, r: Ring) -> (RingThread, Arc<Poison>, Arc<WaitRing>) {
+        let fatal = Arc::new(Poison::default());
+        fatal.watch(&r.control);
         let wait_ring = Arc::new(WaitRing::default());
-        let t = spawn(RingId::new(7).unwrap(), r, rec, Arc::clone(&fatal), Arc::clone(&wait_ring));
+        let (id, threads) = (RingId::new(7).unwrap(), Threads::default());
+        let t = spawn(id, r, rec, Arc::clone(&fatal), Arc::clone(&wait_ring), &threads)
+            .expect("a thread");
         (t, fatal, wait_ring)
     }
 
@@ -984,7 +989,7 @@ mod tests {
 
         assert_eq!(rec.batches.lock().unwrap().as_slice(), &[b"hello ring".to_vec()]);
         until("the head to catch up", || head(&map) == 10);
-        assert!(!fatal.load(Ordering::Acquire), "nothing went wrong");
+        assert!(!fatal.is_set(), "nothing went wrong");
         t.stop();
     }
 
@@ -1100,7 +1105,7 @@ mod tests {
         // One byte more than the buffer can hold.
         assert!(map.store_u32(4, BUF_SIZE as u32 + 1));
 
-        until("the context to be poisoned", || fatal.load(Ordering::Acquire));
+        until("the context to be poisoned", || fatal.is_set());
         until("the guest to be told", || status(&map) & STATUS_FATAL != 0);
         assert!(rec.batches.lock().unwrap().is_empty(), "nothing was dispatched from it");
         t.stop();

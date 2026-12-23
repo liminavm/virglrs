@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::ring_thread::BarrierWaiter;
 use crate::ids::{ContextId, FenceId, RingIdx};
+use crate::threads::Threads;
 
 use super::cs::{self, Handle, HostHandle, ObjectId, PoolOf, TypedHandle};
 use super::ledger;
@@ -1621,6 +1622,8 @@ struct RingQueuesInner {
     /// `LIMINA_TEST_PRESENT_COPY_DELAY_MS`, read with the other knob when the context was made.
     #[cfg(target_os = "macos")]
     copies_delay: Option<std::time::Duration>,
+    /// Where the threads below come from.
+    threads: Threads,
 }
 
 /// The thread that answers present fences, and the channel feeding it.
@@ -1691,13 +1694,14 @@ impl Drop for RingSync {
 }
 
 impl RingQueues {
-    pub fn new(ctx: ContextId, retire: crate::fence::Handle) -> RingQueues {
+    pub fn new(ctx: ContextId, retire: crate::fence::Handle, threads: Threads) -> RingQueues {
         #[cfg(target_os = "macos")]
         let knobs = super::present_copy::Knobs::from_env();
         RingQueues {
             inner: Arc::new(RingQueuesInner {
                 ctx,
                 retire: Some(retire),
+                threads,
                 bound: Mutex::new(BTreeMap::new()),
                 ordered: AtomicU64::new(0),
                 present: Mutex::new(None),
@@ -1724,6 +1728,7 @@ impl RingQueues {
             inner: Arc::new(RingQueuesInner {
                 ctx: ContextId::new(1).expect("1 is not zero"),
                 retire: None,
+                threads: Threads::default(),
                 bound: Mutex::new(BTreeMap::new()),
                 ordered: AtomicU64::new(0),
                 present: Mutex::new(None),
@@ -1743,21 +1748,24 @@ impl RingQueues {
     /// A ring already bound keeps its binding: the C refuses a second bind outright, and the same
     /// reasoning applies -- one ring's fences have one order, so a second queue for it would be a
     /// second answer.
-    fn bind(&self, ring: RingIdx, queue: Arc<HostQueue>) {
+    ///
+    /// `Err` is no thread to order them on. A fence retired unordered says work is done that is
+    /// not, so the queue is not handed out.
+    fn bind(&self, ring: RingIdx, queue: Arc<HostQueue>) -> std::io::Result<()> {
         let Some(retire) = self.inner.retire.clone() else {
-            return;
+            return Ok(());
         };
         let mut bound = self.inner.bound.lock().expect("the ring-queue lock is never poisoned");
         if bound.contains_key(&ring) {
-            return;
+            return Ok(());
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let going = Arc::new(AtomicBool::new(true));
         let (q, ctx, g) = (Arc::clone(&queue), self.inner.ctx, Arc::clone(&going));
-        let thread = std::thread::Builder::new()
-            .name(format!("virglrs-ring{}-sync", ring.0))
-            .spawn(move || sync_thread(&q, ring, ctx, &retire, &rx, &g))
-            .expect("spawning a ring's fence thread");
+        let thread =
+            self.inner.threads.start(format!("virglrs-ring{}-sync", ring.0), move || {
+                sync_thread(&q, ring, ctx, &retire, &rx, &g)
+            })?;
         // Said once per ring, unprompted. A build where no ring is ever bound retires every
         // fence unordered and looks, from a frame count alone, exactly like one where the
         // ordering is working -- so the binding says so itself rather than leaving a later
@@ -1769,6 +1777,7 @@ impl RingQueues {
             queue.handle.raw()
         );
         bound.insert(ring, RingSync { queue, jobs: Some(tx), thread: Some(thread), going });
+        Ok(())
     }
 
     /// Forget every ring bound to a queue of `device`, so the device can be destroyed.
@@ -1936,15 +1945,26 @@ impl RingQueues {
             let (tx, rx) = std::sync::mpsc::channel();
             let going = Arc::new(AtomicBool::new(true));
             let (inner, g) = (Arc::clone(&self.inner), Arc::clone(&going));
-            let thread = std::thread::Builder::new()
-                .name(format!("virglrs-ctx{}-present", self.inner.ctx.get()))
-                .spawn(move || present_thread(&inner, &retire, &rx, &g))
-                .expect("spawning a context's present thread");
-            eprintln!(
-                "[virglrs] ctx {}: present fences are ordered on this context's queues",
-                self.inner.ctx.get()
-            );
-            PresentSync { jobs: Some(tx), thread: Some(thread), going }
+            let ctx = self.inner.ctx.get();
+            let thread = self
+                .inner
+                .threads
+                .start(format!("virglrs-ctx{ctx}-present"), move || {
+                    present_thread(&inner, &retire, &rx, &g)
+                })
+                .inspect_err(|why| {
+                    eprintln!("[virglrs] ctx {ctx}: its presents wait for no fence: {why}");
+                })
+                .ok();
+            // With no thread the context presents the way one with no queue does, from here on:
+            // the frame is shown at once, and may be a beat stale.
+            let jobs = thread.is_some().then_some(tx);
+            if jobs.is_some() {
+                eprintln!(
+                    "[virglrs] ctx {ctx}: present fences are ordered on this context's queues"
+                );
+            }
+            PresentSync { jobs, thread, going }
         });
         let Some(jobs) = sync.jobs.as_ref() else {
             return false;
@@ -4937,18 +4957,22 @@ impl Driver {
     }
 
     /// A device's queue, which is owned by the device and never created or destroyed.
+    ///
+    /// `Err` is a queue whose fences there is no thread to order: see [`RingQueues::bind`].
     pub fn device_queue(
         &mut self,
         device: VkDevice,
         info: cs::Decoded<'_, VkDeviceQueueInfo2>,
-    ) -> Option<VkQueue> {
-        let d = self.devices.get(&device)?;
+    ) -> std::io::Result<Option<VkQueue>> {
+        let Some(d) = self.devices.get(&device) else {
+            return Ok(None);
+        };
         let mut out = VkQueue::NULL;
         // SAFETY: `device` is a handle this table was loaded from and `info` is an arena
         // allocation live for the call.
         unsafe { (d.fns.vkGetDeviceQueue2())(device, info.get(), &mut out) };
         if out.is_null() {
-            return None;
+            return Ok(None);
         }
         // Asking twice for the same queue is how a guest works, not a mistake: Vulkan hands back
         // the same handle each time, and the answer recorded here is the same both times -- so
@@ -4964,9 +4988,9 @@ impl Driver {
         if let Some(ring) = chain_find::<VkDeviceQueueTimelineInfoMESA>(info.pNext)
             .and_then(|t| fenceable_ring(t.ringIdx))
         {
-            self.ring_queues.bind(ring, slot);
+            self.ring_queues.bind(ring, slot)?;
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Destroy a device and forget its entry points.
@@ -23282,8 +23306,30 @@ mod tests {
                 .handle();
         let ctx = ContextId::new(4).expect("4 is not zero");
 
+        // With no thread to order them on, the queue is refused rather than handed out with
+        // fences that would say its work is done when it is not.
         let mut d = Driver::new(Account::for_test(None));
-        d.attach_ring_queues(RingQueues::new(ctx, retire));
+        d.attach_ring_queues(RingQueues::new(ctx, retire.clone(), Threads::for_test(0)));
+        let mut fns = crate::vulkan::Device::default();
+        fns.plant_vkGetDeviceQueue2(get_queue);
+        d.plant_device(VkDevice::forged(DEVICE), fns);
+        let timeline = VkDeviceQueueTimelineInfoMESA {
+            sType: VkStructureType::VK_STRUCTURE_TYPE_DEVICE_QUEUE_TIMELINE_INFO_MESA,
+            pNext: core::ptr::null(),
+            ringIdx: RING,
+        };
+        let info = VkDeviceQueueInfo2 {
+            sType: VkStructureType::VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+            pNext: (&raw const timeline).cast(),
+            ..Default::default()
+        };
+        d.device_queue(VkDevice::forged(DEVICE), cs::Decoded::planted(&info))
+            .expect_err("no thread to order its fences on");
+        d.abandon_planted();
+
+        // One thread is the ring's; there is none for its presents, which wait for no fence then.
+        let mut d = Driver::new(Account::for_test(None));
+        d.attach_ring_queues(RingQueues::new(ctx, retire, Threads::for_test(1)));
         let mut fns = crate::vulkan::Device::default();
         fns.plant_vkGetDeviceQueue2(get_queue);
         fns.plant_vkCreateFence(create_fence);
@@ -23306,11 +23352,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            d.device_queue(VkDevice::forged(DEVICE), cs::Decoded::planted(&info)),
+            d.device_queue(VkDevice::forged(DEVICE), cs::Decoded::planted(&info))
+                .expect("a thread"),
             Some(VkQueue::forged(QUEUE))
         );
 
         assert!(d.ring_queues().fence(RingIdx(RING), FenceId(11)), "the ring has a queue");
+        assert!(!d.ring_queues().present_fence(Vec::new(), FenceId(12)), "no thread to answer it");
         assert_eq!(SUBMITS.load(Ordering::Acquire), 1, "ordered by an empty submit on the queue");
         assert_eq!(
             rx.recv_timeout(Duration::from_millis(200)),
@@ -23434,7 +23482,7 @@ mod tests {
         let ctx = ContextId::new(7).expect("7 is not zero");
 
         let mut d = Driver::new(Account::for_test(None));
-        d.attach_ring_queues(RingQueues::new(ctx, retire));
+        d.attach_ring_queues(RingQueues::new(ctx, retire, Threads::default()));
 
         // Before any queue is bound there is nothing to fence, and the caller is told so rather
         // than being handed a fence that would never retire and a frame that would never show.
@@ -23464,7 +23512,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            d.device_queue(VkDevice::forged(DEVICE), cs::Decoded::planted(&info)),
+            d.device_queue(VkDevice::forged(DEVICE), cs::Decoded::planted(&info))
+                .expect("a thread"),
             Some(VkQueue::forged(QUEUE))
         );
 

@@ -302,7 +302,7 @@ impl Vkr {
         assert!(!self.contexts.contains_key(&id), "{id:?} already had a venus context");
         let key = ContextKey { id, generation: self.generations };
         self.generations += 1;
-        let fences = RingQueues::new(id, self.retire.clone());
+        let fences = RingQueues::new(id, self.retire.clone(), self.budget.threads().clone());
         let mut context = Context::new(key, &self.budget, name);
         // The one place a context's driver is given real fence queues. Without them every ring
         // fence retires the moment it is asked for, saying work is done that has only been
@@ -436,6 +436,7 @@ impl Vkr {
         }
         let fatal = ctx.fatal_flag();
         let wait_ring = ctx.wait_ring();
+        let threads = self.budget.threads().clone();
         ctx.start_idle_rings(|ring_id, ring: Ring| {
             let dispatch = RingDispatch {
                 ctx: Weak::clone(&weak),
@@ -450,6 +451,7 @@ impl Vkr {
                 Arc::new(dispatch),
                 Arc::clone(&fatal),
                 Arc::clone(&wait_ring),
+                &threads,
             )
         });
     }
@@ -671,6 +673,10 @@ mod tests {
     }
 
     fn vkr() -> (Vkr, Arc<GuestMap>) {
+        vkr_on(&Budget::with_cap(None, false))
+    }
+
+    fn vkr_on(budget: &Arc<Budget>) -> (Vkr, Arc<GuestMap>) {
         let (fd, map) =
             crate::guest_mem::anonymous_shm(0x24000, "virglrs-vkrtest").expect("minted");
         drop(fd);
@@ -683,7 +689,7 @@ mod tests {
             crate::vrend::debug::Switches::default(),
         )
         .handle();
-        let mut v = Vkr::new(Config::default(), table, &Budget::with_cap(None, false), retire);
+        let mut v = Vkr::new(Config::default(), table, budget, retire);
         v.context_create(ctx_id(), String::new());
         (v, map)
     }
@@ -838,6 +844,62 @@ mod tests {
         let mut enc = crate::venus::cs::Encoder::new(&mut buf, &proto);
         vn_encode_vkExecuteCommandStreamsMESA_args(&mut enc, VkFlags(0), &args);
         buf
+    }
+
+    /// A second ring, in the half of the resource the first leaves alone.
+    fn second_ring_info() -> VkRingCreateInfoMESA {
+        VkRingCreateInfoMESA {
+            offset: 0x23000,
+            size: 0x200,
+            bufferOffset: 0x80,
+            bufferSize: 0x100,
+            extraOffset: 0x180,
+            extraSize: 4,
+            ..ring_info()
+        }
+    }
+
+    fn told_it_is_dead(map: &GuestMap, ring: usize) -> bool {
+        let status = map.load_u32(ring + 8).expect("inside the mapping");
+        status & ring_thread::STATUS_FATAL != 0
+    }
+
+    /// A guest past the threads it may have running loses the context that asked, and is told on
+    /// the ring it was about to wait on. The rings it already had go too, for they are the same
+    /// context's; the process, and every other VM's worth of work in it, does not.
+    #[test]
+    fn a_ring_there_is_no_thread_for_poisons_its_context_and_says_so() {
+        let (mut v, map) = vkr_on(&Budget::with_threads(1));
+        assert!(v.submit(ctx_id(), &wire_create_ring(7, &ring_info())).expect("created").ran());
+        assert!(!told_it_is_dead(&map, 0), "the first has a thread");
+
+        let _ = v.submit(ctx_id(), &wire_create_ring(8, &second_ring_info()));
+        assert!(told_it_is_dead(&map, 0x23000), "the second has none, and says so");
+        assert!(told_it_is_dead(&map, 0), "and so does the first");
+        assert_eq!(v.submit(ctx_id(), &wire_submit_vq(7, 1)), Ok(Submitted::Poisoned));
+
+        // What the dead context held is another's to use.
+        v.context_destroy(ctx_id());
+        assert!(map.store_u32(8, 0) && map.store_u32(0, 0), "the guest clears its ring");
+        v.context_create(ctx_id(), String::new());
+        assert!(v.submit(ctx_id(), &wire_create_ring(7, &ring_info())).expect("created").ran());
+        assert!(!told_it_is_dead(&map, 0));
+        v.context_destroy(ctx_id());
+    }
+
+    /// A context poisoned by one stream tells the guest on every ring it has: a thread waiting on
+    /// another ring would otherwise wait for work that will never be read.
+    #[test]
+    fn a_poisoned_context_tells_the_guest_on_every_ring() {
+        let (mut v, map) = vkr();
+        for (id, info) in [(7, ring_info()), (8, second_ring_info())] {
+            assert!(v.submit(ctx_id(), &wire_create_ring(id, &info)).expect("created").ran());
+        }
+        assert!(!told_it_is_dead(&map, 0) && !told_it_is_dead(&map, 0x23000));
+        // On the context's own stream, which is neither ring's.
+        let _ = v.submit(ctx_id(), &wire_destroy_ring(99));
+        assert!(told_it_is_dead(&map, 0) && told_it_is_dead(&map, 0x23000));
+        v.context_destroy(ctx_id());
     }
 
     /// A transport wait inside an executed stream is refused, rather than suspending a batch that
