@@ -4496,6 +4496,93 @@ mod tests {
         assert_eq!(live.dropped_on_resume(&[Rebuild::OTHER]), 0);
     }
 
+    /// What is bound is exported as it stands, whatever order it was set in: one set that covers
+    /// part of another's slots, a slot emptied, a slot whose buffer is gone. A rebuild that holds
+    /// the same exports the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_rebuild_holds_the_buffers_and_images_the_context_held() {
+        use crate::vrend::journal;
+        use crate::vrend::pipe::{ImageAccess, ShaderStage};
+        use crate::vrend::proto::{
+            Command, Format, IndexBuffer, IndexType, ShaderBuffer, ShaderImage, VertexBuffer,
+        };
+        let _display = crate::vrend::one_display_at_a_time();
+        let everything = [Rebuild::BUFFER, Rebuild::OTHER, Rebuild::WINDOW];
+        let mut live = Rebuild::new(&everything);
+        live.submit(&Rebuild::over_the_window());
+        let (kept, freed) = (Rebuild::res(Rebuild::OTHER), Rebuild::res(Rebuild::BUFFER));
+        let stage = ShaderStage::Fragment;
+        let vbo = |r, stride| VertexBuffer { stride, offset: 4, resource: Some(r) };
+        let ssbo = |r: Option<_>, length| ShaderBuffer { offset: 0, length, resource: r };
+        let ubo = |index, resource| Command::SetUniformBuffer {
+            stage,
+            index,
+            offset: 0,
+            length: 16,
+            resource,
+        };
+        let image = ShaderImage {
+            format: Format::from_wire(1).expect("B8G8R8A8_UNORM"),
+            access: ImageAccess::from_wire(1).expect("read"),
+            layer_offset: 0,
+            level_size: 0,
+            resource: Rebuild::res(Rebuild::WINDOW),
+        };
+        live.submit(&[
+            Command::SetVertexBuffers(vec![vbo(kept, 8), vbo(freed, 12)]),
+            Command::SetIndexBuffer(Some(IndexBuffer {
+                resource: kept,
+                index_type: IndexType::U16,
+                offset: 2,
+            })),
+            ubo(1, Some(kept)),
+            ubo(2, Some(kept)),
+            ubo(1, None),
+            ubo(3, Some(freed)),
+            Command::SetShaderBuffers {
+                stage,
+                start_slot: 0,
+                buffers: vec![ssbo(Some(kept), 16), ssbo(Some(kept), 16)],
+            },
+            Command::SetShaderBuffers {
+                stage,
+                start_slot: 1,
+                buffers: vec![ssbo(Some(kept), 32), ssbo(None, 0)],
+            },
+            Command::SetShaderImages { stage, start_slot: 1, images: vec![Some(image)] },
+        ]);
+        live.r.resource_unref(freed);
+        // The last entry, which is what is held: everything else is a create or a last command.
+        let held = |r: &mut Renderer| {
+            let blob = r.journal_export(Rebuild::ctx()).expect("a classic context journals");
+            journal::parse(&blob).expect("it reads").pop().expect("something is held").chunks
+        };
+        let mut want = Vec::new();
+        let mut say = |c: Command| crate::vrend::encode::encode(&c, &mut want);
+        let gone = VertexBuffer { resource: None, ..vbo(freed, 12) };
+        say(Command::SetVertexBuffers(vec![vbo(kept, 8), gone]));
+        say(Command::SetIndexBuffer(Some(IndexBuffer {
+            resource: kept,
+            index_type: IndexType::U16,
+            offset: 2,
+        })));
+        say(ubo(2, Some(kept)));
+        let buffers = vec![ssbo(Some(kept), 16), ssbo(Some(kept), 32)];
+        say(Command::SetShaderBuffers { stage, start_slot: 0, buffers });
+        say(Command::SetShaderImages { stage, start_slot: 0, images: vec![None, Some(image)] });
+        assert_eq!(held(&mut live.r), vec![want.clone()]);
+
+        let journal = live.r.journal_export(Rebuild::ctx()).expect("a classic context journals");
+        drop(live);
+        let mut to = Rebuild::new(&[Rebuild::OTHER, Rebuild::WINDOW]).r;
+        to.replay_begin(Rebuild::ctx()).expect("rebuilding");
+        to.journal_restore(Rebuild::ctx(), &journal).expect("the journal reads");
+        to.replay_upto(Rebuild::ctx(), u64::MAX).expect("nothing poisons");
+        assert_eq!(to.replay_end(Rebuild::ctx()).expect("the context is here"), 0);
+        assert_eq!(held(&mut to), vec![want]);
+    }
+
     /// Views and surfaces over a freed resource are left out of the export, so the sampler units
     /// and the framebuffer that still hold them are rebuilt without them.
     #[cfg(target_os = "macos")]

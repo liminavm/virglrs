@@ -29,7 +29,7 @@ use super::gl::{
     GLuint, Gl, ImageUnit, Immutable, PipelineName, ProgramName, QueryName, QueryWord, SamplerName,
     ShaderName, TextureName, TextureUnit, TransformFeedbackName, UniformLocation, VertexArrayName,
 };
-use super::journal::{self, Census, Entry, Retained, Seq, StateKey, Step, order, state_key};
+use super::journal::{self, Census, Entry, Leaves, Retained, Seq, StateKey, Step, leaves, order};
 use super::pipe::slots::{
     MAX_COLOR_BUFS, MAX_CONSTANT_BUFFERS, MAX_SAMPLERS, MAX_SHADER_BUFFERS, MAX_SHADER_IMAGES,
     MAX_VIEWPORTS,
@@ -56,6 +56,8 @@ mod blit;
 pub(crate) mod deindex;
 #[path = "context/draw.rs"]
 mod draw;
+#[path = "context/held.rs"]
+mod held;
 #[path = "context/select.rs"]
 mod select;
 #[path = "context/units.rs"]
@@ -1099,7 +1101,8 @@ pub struct SubContext {
     /// second time. Zero means the context made this sub-context itself rather than the guest
     /// asking for it -- true only of sub-context 0, which a fresh context already has.
     created_at: Seq,
-    /// The last command that set each slot of this sub-context's current state.
+    /// The last command that set each slot of this sub-context's current state, for the state that
+    /// is not written from what is held below (see [`journal::leaves`]).
     ///
     /// Latest-wins per slot, and it lives here rather than in a per-context log so that
     /// `DESTROY_SUB_CTX` takes it away with everything else the sub-context owned. Only what the
@@ -1754,9 +1757,9 @@ impl Context {
             };
             // Read before the command is consumed, recorded only if it ran: the journal holds
             // what this context accepted, never what it refused.
-            let slot = state_key(&framed.cmd);
-            // The sampler units are rebuilt from what they hold rather than retained as a command
-            // (see `state_key`), so what is recorded for them is only when they changed.
+            let leaves = leaves(&framed.cmd);
+            // The sampler units name objects, so what they rebuild to has its own place among the
+            // creates: when they last changed.
             let units = match &framed.cmd {
                 Command::SetSamplerViews { stage, .. }
                 | Command::BindSamplerStates { stage, .. } => Some(*stage),
@@ -1788,19 +1791,24 @@ impl Context {
                 host.gl.drain_errors();
                 continue;
             }
-            if let Some(slot) = slot {
-                let seq = self.seq.advance();
-                // One lookup, and the slot's existing buffer is refilled rather than replaced:
-                // see `Retained::reuse`. This runs on most draws.
-                self.sub_mut()
-                    .state
-                    .entry(slot)
-                    .and_modify(|at| at.reuse(seq, wire))
-                    .or_insert_with(|| Retained::new(seq, wire));
-            }
-            if let Some(stage) = units {
-                let seq = self.seq.advance();
-                self.sub_mut().units[stage.index()].stamp(seq);
+            match leaves {
+                Leaves::Command(slot) => {
+                    let seq = self.seq.advance();
+                    // One lookup, and the slot's existing buffer is refilled rather than replaced:
+                    // see `Retained::reuse`. This runs on most draws.
+                    self.sub_mut()
+                        .state
+                        .entry(slot)
+                        .and_modify(|at| at.reuse(seq, wire))
+                        .or_insert_with(|| Retained::new(seq, wire));
+                }
+                Leaves::Held => {
+                    let seq = self.seq.advance();
+                    if let Some(stage) = units {
+                        self.sub_mut().units[stage.index()].stamp(seq);
+                    }
+                }
+                Leaves::Nothing => {}
             }
             self.fill_composites(host);
             // `vrend_check_no_error`: any GL error a command left is the context's error.
@@ -2057,6 +2065,10 @@ impl Context {
             for at in sub.state.values() {
                 c.add(at, false);
             }
+            let held = sub.held(|_| true);
+            if !held.is_empty() {
+                c.add_wire(held.len(), false);
+            }
             for (i, u) in sub.units.iter().enumerate() {
                 if let Some(wire) =
                     ShaderStage::from_wire(i as u32).and_then(|s| u.rebuild(s, |_| true))
@@ -2124,6 +2136,12 @@ impl Context {
                 if let Some(wire) = names.state(at) {
                     feed(at.seq, Cow::Owned(vec![wire]));
                 }
+            }
+            // At the end, after the creation of the sub-context it goes into: a set takes a
+            // position, so there is one past that creation as soon as anything is held.
+            let wire = sub.held(&mut name);
+            if !wire.is_empty() {
+                feed(self.seq, Cow::Owned(vec![wire]));
             }
             for (i, u) in sub.units.iter().enumerate() {
                 let there = |h| sub.objects.rebuilt_before(h, u.touched(), &held);

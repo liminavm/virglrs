@@ -7,12 +7,21 @@
 //! that comes back empty is invisible from inside the VM -- the clients render into the void and
 //! every process-survival signal stays green. The journal is what makes the world rebuildable.
 //!
-//! **The wire is retained, not re-derived.** The obvious alternative is to walk the decoded state
-//! at export time and emit the commands that would rebuild it. That dies on shaders:
-//! [`ShaderText::Whole`](super::context::ShaderText) holds parsed IR and the source text is gone
-//! the moment it completes, so the one object class that dominates the bill of materials cannot be
-//! re-serialized at all. Retaining the dwords the guest sent is the only thing that works for
-//! every class, so it is what every class does -- one mechanism, not two.
+//! **A create is retained as the guest sent it.** [`ShaderText::Whole`](super::context::ShaderText)
+//! holds parsed IR and the source text is gone the moment it completes, so the object class that
+//! dominates the bill of materials cannot be written again from what the renderer holds. Every
+//! class of object is therefore kept as its dwords.
+//!
+//! **What is bound is written from what is held.** The sampler units, the shader slots, the
+//! buffers and the images are in the sub-context for its draws, in full, and a rebuild is given
+//! those (`Units::rebuild`, `Bound::rebuild`, `SubContext::held`). The last command that set them
+//! would be a second copy of the same fact, and the two disagree as soon as the guest frees
+//! something bound. [`leaves`] has every command say which of the two it is.
+//!
+//! **The rest of the state is its last command per slot**: values that name nothing, and four that
+//! name objects the sub-context does not keep by handle -- the framebuffer, whose slots hold the
+//! surfaces' descriptions and outlive the objects, the capture, the render condition, and the
+//! blend, depth-stencil, rasterizer and vertex-element binds.
 //!
 //! **The record belongs to the thing it created.** The C keeps a per-context log keyed by handle
 //! and prunes it at each destroy site. That is a second table holding one fact, and it fails the
@@ -22,10 +31,10 @@
 //! a sub-context's latest-wins state goes with the sub-context, and a blob-defining resource
 //! create goes with the resource.
 //!
-//! **What a retained command names may be gone.** A guest frees a resource, or destroys an object,
-//! that its last set or bind still names: the live context keeps the state, which is harmless, but
-//! a rebuild would name what nothing re-creates. [`Named`] is asked about every handle an exported
-//! state command carries, and one that is gone is exported as an empty slot.
+//! **What either names may be gone.** A guest frees a resource, or destroys an object, that a slot
+//! or a last command still names: the live context keeps the state, which is harmless, but a
+//! rebuild would name what nothing re-creates. Every handle exported is asked about, and one that
+//! is gone is exported as an empty slot; [`Named`] does it for the retained commands.
 
 use std::borrow::Cow;
 
@@ -130,31 +139,33 @@ pub struct StateKey {
     slot: (u32, u32),
 }
 
-/// The state slot this command sets, or `None` if it leaves nothing that has to be rebuilt.
+/// What a rebuild is owed for a command that ran.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Leaves {
+    /// State kept as this command, the last one for its slot.
+    Command(StateKey),
+    /// State the sub-context holds and writes for itself. The command only takes a position, so
+    /// that what is written stands after the creates it depends on.
+    Held,
+    /// Nothing, or something its own record accounts for.
+    Nothing,
+}
+
+/// What this command leaves for a rebuild.
 ///
 /// The match is exhaustive and has no catch-all: every command answers the question, and a
 /// command added to the protocol does not compile until it answers too. The arms below say which
-/// kind of `None` each one is.
-pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
+/// kind of [`Leaves::Nothing`] each one is.
+pub fn leaves(cmd: &Command<'_>) -> Leaves {
     let stage_slot = |s: &ShaderStage, n: &u32| (s.index() as u32, *n);
     let (cmd, slot) = match cmd {
         // Per object type: one bind of each kind is current at a time.
         Command::BindObject { kind, .. } => (Cmd::BindObject, (kind.wire(), 0)),
-        // Per stage and the first slot the set writes.
+        // Per stage and index.
         Command::SetConstantBuffer { stage, index, .. } => {
             (Cmd::SetConstantBuffer, stage_slot(stage, index))
         }
-        Command::SetUniformBuffer { stage, index, .. } => {
-            (Cmd::SetUniformBuffer, stage_slot(stage, index))
-        }
-        Command::SetShaderBuffers { stage, start_slot, .. } => {
-            (Cmd::SetShaderBuffers, stage_slot(stage, start_slot))
-        }
-        Command::SetShaderImages { stage, start_slot, .. } => {
-            (Cmd::SetShaderImages, stage_slot(stage, start_slot))
-        }
         // Per first slot.
-        Command::SetAtomicBuffers { start_slot, .. } => (Cmd::SetAtomicBuffers, (*start_slot, 0)),
         Command::SetViewportState { start_slot, .. } => (Cmd::SetViewportState, (*start_slot, 0)),
         Command::SetScissorState { start_slot, .. } => (Cmd::SetScissorState, (*start_slot, 0)),
         // Per tweak.
@@ -162,8 +173,6 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         // One of each per sub-context.
         Command::SetFramebufferState { .. } => (Cmd::SetFramebufferState, (0, 0)),
         Command::SetFramebufferStateNoAttach { .. } => (Cmd::SetFramebufferStateNoAttach, (0, 0)),
-        Command::SetVertexBuffers(_) => (Cmd::SetVertexBuffers, (0, 0)),
-        Command::SetIndexBuffer(_) => (Cmd::SetIndexBuffer, (0, 0)),
         Command::SetStencilRef { .. } => (Cmd::SetStencilRef, (0, 0)),
         Command::SetBlendColor(_) => (Cmd::SetBlendColor, (0, 0)),
         Command::SetClipState(_) => (Cmd::SetClipState, (0, 0)),
@@ -174,22 +183,30 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         Command::SetTessState(_) => (Cmd::SetTessState, (0, 0)),
         Command::SetRenderCondition { .. } => (Cmd::SetRenderCondition, (0, 0)),
 
+        // The sampler units, buffers and images are written from what they hold when the journal is
+        // (`Context::journal`). A view or a sampler state destroyed while bound leaves its slot
+        // live, and its handle free for the guest's next create, so the last command sent names
+        // objects the units no longer hold -- replayed, it binds nothing past the dead view and
+        // binds a reused handle into a slot that was empty.
+        Command::SetSamplerViews { .. } | Command::BindSamplerStates { .. } => return Leaves::Held,
+        // Likewise the shader slots (`Bound::rebuild`): a shader destroyed while bound stays
+        // bound, and the C ignores a bind naming no shader of the stage, so the last bind sent can
+        // name what the slot does not hold.
+        Command::BindShader { .. } => return Leaves::Held,
+        // And the buffers and images (`SubContext::held`), one set of which can cover part of
+        // another's slots.
+        Command::SetVertexBuffers(_)
+        | Command::SetIndexBuffer(_)
+        | Command::SetUniformBuffer { .. }
+        | Command::SetShaderBuffers { .. }
+        | Command::SetShaderImages { .. }
+        | Command::SetAtomicBuffers { .. } => return Leaves::Held,
+
         // Everything below rebuilds nothing, and each says which of the three kinds it is. The
         // arms are spelled out because the catch-all they replace was a silent one: a command
         // added to the protocol fell into it and was never retained, and nothing said so until a
         // restored context died on the state it had lost. Now the build refuses the new variant
         // until someone answers the question for it.
-
-        // State, but not kept as the command that set it: the sampler units are rebuilt from what
-        // they hold when the journal is written (`Context::journal`). A view or a sampler state
-        // destroyed while bound leaves its slot live, and its handle free for the guest's next
-        // create, so the last command sent names objects the units no longer hold -- replayed, it
-        // binds nothing past the dead view and binds a reused handle into a slot that was empty.
-        Command::SetSamplerViews { .. } | Command::BindSamplerStates { .. } => return None,
-        // Likewise the shader slots (`Bound::rebuild`): a shader destroyed while bound stays
-        // bound, and the C ignores a bind naming no shader of the stage, so the last bind sent can
-        // name what the slot does not hold.
-        Command::BindShader { .. } => return None,
 
         // Work, not state: the client re-issues these every frame, so a rebuild that starts with
         // none of them is a rebuild that is simply between frames.
@@ -205,7 +222,7 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         | Command::CopyTransfer3d { .. }
         | Command::EndTransfers { .. }
         | Command::MemoryBarrier { .. }
-        | Command::TextureBarrier { .. } => return None,
+        | Command::TextureBarrier { .. } => return Leaves::Nothing,
 
         // A question and its answer. Nothing is left behind to restore, and a query the guest
         // opened across the rebuild has lost what it was counting either way.
@@ -214,7 +231,7 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         | Command::GetQueryResult { .. }
         | Command::GetQueryResultQbo { .. }
         | Command::GetMemoryInfo { .. }
-        | Command::GetPipeResourceLayout { .. } => return None,
+        | Command::GetPipeResourceLayout { .. } => return Leaves::Nothing,
 
         // A frame's worth of decoding. The codec and the target are retained on the records
         // themselves; what happens between BEGIN_FRAME and END_FRAME is one picture, and a
@@ -223,7 +240,7 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         | Command::DecodeMacroblock { .. }
         | Command::DecodeBitstream { .. }
         | Command::EncodeBitstream { .. }
-        | Command::EndFrame { .. } => return None,
+        | Command::EndFrame { .. } => return Leaves::Nothing,
 
         // Structural: retained by whatever owns the thing itself, so that a destroy prunes the
         // journal by dropping rather than by remembering to.
@@ -237,7 +254,7 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         | Command::CreateVideoCodec { .. }
         | Command::DestroyVideoCodec { .. }
         | Command::CreateVideoBuffer { .. }
-        | Command::DestroyVideoBuffer { .. } => return None,
+        | Command::DestroyVideoBuffer { .. } => return Leaves::Nothing,
 
         // Neither. `LINK_SHADER` assembles early a program a draw would assemble on demand,
         // restoring the previous binds when it is done; a marker is a name for a human; debug
@@ -245,9 +262,9 @@ pub fn state_key(cmd: &Command<'_>) -> Option<StateKey> {
         Command::LinkShader { .. }
         | Command::SendStringMarker { .. }
         | Command::SetDebugFlags { .. }
-        | Command::Nop { .. } => return None,
+        | Command::Nop { .. } => return Leaves::Nothing,
     };
-    Some(StateKey { cmd, slot })
+    Leaves::Command(StateKey { cmd, slot })
 }
 
 /// Which handles a rebuild will find something under, asked of every one an exported command
@@ -262,11 +279,6 @@ pub struct Named<'a> {
 }
 
 impl Named<'_> {
-    /// Empty `slot` if the resource in it is gone.
-    fn keep_resource(&mut self, slot: &mut Option<ResourceHandle>) {
-        *slot = slot.filter(|h| (self.resource)(*h));
-    }
-
     /// Empty `slot` if the object in it is gone.
     fn keep_object(&self, slot: &mut Option<ObjectHandle>) {
         *slot = slot.filter(|h| (self.object)(*h));
@@ -274,7 +286,7 @@ impl Named<'_> {
 
     /// Empty the slots of `cmd`, a state command, whose resource or object is gone.
     ///
-    /// Exhaustive over what [`state_key`] retains: a command that sets state answers here which
+    /// Exhaustive over what [`leaves`] has retained: a command that sets state answers here which
     /// handles it carries, and one added to the protocol does not compile until it does.
     fn keep(&mut self, cmd: &mut Command<'_>) {
         match cmd {
@@ -291,20 +303,6 @@ impl Named<'_> {
                 }
             }
             Command::SetRenderCondition { query, .. } => self.keep_object(query),
-            Command::SetVertexBuffers(buffers) => {
-                buffers.iter_mut().for_each(|b| self.keep_resource(&mut b.resource));
-            }
-            Command::SetIndexBuffer(buffer) => {
-                *buffer = buffer.filter(|b| (self.resource)(b.resource));
-            }
-            Command::SetUniformBuffer { resource, .. } => self.keep_resource(resource),
-            Command::SetShaderBuffers { buffers, .. }
-            | Command::SetAtomicBuffers { buffers, .. } => {
-                buffers.iter_mut().for_each(|b| self.keep_resource(&mut b.resource));
-            }
-            Command::SetShaderImages { images, .. } => {
-                images.iter_mut().for_each(|i| *i = i.filter(|i| (self.resource)(i.resource)));
-            }
 
             // State that names nothing.
             Command::SetConstantBuffer { .. }
@@ -320,8 +318,14 @@ impl Named<'_> {
             | Command::SetPolygonStipple(_)
             | Command::SetTessState(_) => {}
 
-            // Not retained as state: see `state_key`.
-            Command::SetSamplerViews { .. }
+            // Not retained as state: see `leaves`.
+            Command::SetVertexBuffers(_)
+            | Command::SetIndexBuffer(_)
+            | Command::SetUniformBuffer { .. }
+            | Command::SetShaderBuffers { .. }
+            | Command::SetShaderImages { .. }
+            | Command::SetAtomicBuffers { .. }
+            | Command::SetSamplerViews { .. }
             | Command::BindSamplerStates { .. }
             | Command::BindShader { .. }
             | Command::Clear { .. }
