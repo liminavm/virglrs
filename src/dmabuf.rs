@@ -143,7 +143,7 @@ impl PlanarFormat {
 /// and never 0, which the C ABI answers for a resource with no surface at all.
 fn next_id() -> SurfaceId {
     static NEXT: AtomicU32 = AtomicU32::new(1);
-    let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(id_after(n)));
+    let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(id_after(n)));
     SurfaceId(id.expect("the update always answers"))
 }
 
