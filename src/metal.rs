@@ -302,6 +302,13 @@ impl PlanarFormat {
         }
     }
 
+    /// The DRM fourcc a guest and an embedder name it by.
+    pub fn drm_fourcc(self) -> DrmFourcc {
+        match self {
+            PlanarFormat::BiPlanar420 => DrmFourcc::new(*b"NV12"),
+        }
+    }
+
     /// The `MTLPixelFormat` a plane is *sampled* as, which is what its pitch must suit.
     ///
     /// Asked per plane rather than of the surface, because the surface has no Metal format at
@@ -364,7 +371,7 @@ pub struct Surface {
     surface: NonNull<CfType>,
     /// Who it was handed to, if anyone: the one it must be released to.
     publisher: Option<Arc<dyn Publisher>>,
-    /// Whether a venus context has been lent this surface. See [`Self::mark_lent`].
+    /// Whether a reader outside vrend has been lent this surface. See [`Self::mark_lent`].
     lent: std::sync::atomic::AtomicBool,
 }
 
@@ -885,6 +892,13 @@ impl Surface {
         PixelFormat::ALL.into_iter().find(|f| f.fourcc() == code)
     }
 
+    /// The layout of a planar surface, or `None` for one that is not, or is in any other.
+    pub fn planar_format(&self) -> Option<PlanarFormat> {
+        // SAFETY: a read-only query of the live surface this type owns.
+        let code = unsafe { IOSurfaceGetPixelFormat(self.as_ref()) };
+        (code == PlanarFormat::BiPlanar420.fourcc()).then_some(PlanarFormat::BiPlanar420)
+    }
+
     /// How many planes the surface has. Zero for a surface that is not planar.
     pub fn plane_count(&self) -> u32 {
         // SAFETY: a read-only query of the live surface this type owns.
@@ -951,13 +965,15 @@ impl Surface {
         None
     }
 
-    /// Note that this surface was lent to a venus context, which reads it on a Vulkan queue with
-    /// nothing on this side in between. Latched: a lent share can be imported again at any time.
+    /// Note that this surface was lent to a venus context or to the embedder's own renderer, which
+    /// read it on a queue of theirs with nothing on this side in between. Latched: a lent share can
+    /// be imported again at any time.
     ///
     /// Called by [`crate::venus::driver::Lent::new`], the only way to build the share a venus
-    /// context reads through, so a surface cannot be lent without it. What asks is the hardware
+    /// context reads through, and by [`crate::renderer::Renderer::resource_surface_port`], the only
+    /// way an embedder gets one, so a surface cannot be lent without it. What asks is the hardware
     /// decode, which delivers a picture into a surface only once every read of it is known to
-    /// wait -- and a Vulkan read does not.
+    /// wait -- and theirs do not.
     pub fn mark_lent(&self) {
         self.lent.store(true, std::sync::atomic::Ordering::Release);
     }

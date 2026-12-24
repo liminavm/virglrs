@@ -433,6 +433,37 @@ impl SurfaceShape {
     }
 }
 
+/// What a surface lent to an embedder is, as its importer needs it: [`SurfaceShape`], and the
+/// picture with two planes that shape has no format for.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LentShape {
+    pub width: u32,
+    pub height: u32,
+    /// `NV12` for a surface of two planes, one or two 8-bit channels each.
+    pub drm_fourcc: crate::vrend::formats::DrmFourcc,
+    /// The first plane's, where there are planes. An importer lays a texture over a plane at the
+    /// plane's own pitch, which the surface knows.
+    pub bytes_per_row: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl LentShape {
+    /// `None` for a layout no importer is told how to read.
+    fn of(surface: &crate::surface::Surface) -> Option<LentShape> {
+        let (drm_fourcc, bytes_per_row) = match SurfaceShape::of(surface) {
+            Some(shape) => (shape.format.drm_fourcc(), shape.bytes_per_row),
+            None => (surface.planar_format()?.drm_fourcc(), surface.plane(0)?.1),
+        };
+        Some(LentShape {
+            width: surface.width(),
+            height: surface.height(),
+            drm_fourcc,
+            bytes_per_row,
+        })
+    }
+}
+
 /// A blob resource's home in this process, as a VMM needs it to publish the blob to its guest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HostMapping {
@@ -2239,18 +2270,23 @@ impl Renderer {
     /// whose own renderer imports it: the same pages, whichever of vrend, venus or the embedder
     /// made them.
     ///
-    /// Only single-plane surfaces: the four 32-bit formats and a video plane's R8 or RG8.
+    /// The 32-bit formats, a video plane's R8 or RG8, and a decode target of two planes.
     /// `Err(NotExportable)` for a resource with no surface or another kind of one,
     /// `Err(NoResource)` when the handle names nothing. `&mut self` because a classic resource's
-    /// surface is settled before it is handed out, and a decode may still be landing in it.
+    /// surface is settled before it is handed out, and a decode may still be landing in it. The
+    /// surface is marked lent: the embedder reads it with nothing on this side in between.
     #[cfg(target_os = "macos")]
     pub fn resource_surface_port(
         &mut self,
         handle: ResourceHandle,
-    ) -> Result<(crate::metal::SurfacePort, SurfaceShape), Error> {
+    ) -> Result<(crate::metal::SurfacePort, LentShape), Error> {
         self.with_resource(handle, |_| ()).ok_or(Error::NoResource)?;
         let port = self
-            .with_surface(handle, |surface| Some((surface.port()?, SurfaceShape::of(surface)?)))
+            .with_surface(handle, |surface| {
+                let lent = (surface.port()?, LentShape::of(surface)?);
+                surface.mark_lent();
+                Some(lent)
+            })
             .flatten();
         if port.is_none() {
             self.note_no_surface(handle, "to import");
@@ -3494,13 +3530,13 @@ mod tests {
         assert!(port.resolves_to(id.0), "the surface vrend renders into");
         assert_eq!(shape.width, 64);
         assert_eq!(shape.height, 8);
-        assert_eq!(shape.format, crate::surface::PixelFormat::Bgra);
+        assert_eq!(shape.drm_fourcc, crate::surface::PixelFormat::Bgra.drm_fourcc());
         assert!(shape.bytes_per_row >= 64 * 4, "a whole row");
 
         let (_, shape) = r.resource_surface_port(embedded).expect("its own surface comes back");
         assert_eq!(
-            (shape.width, shape.height, shape.format, shape.bytes_per_row),
-            (32, 4, crate::surface::PixelFormat::Rgba, 256)
+            (shape.width, shape.height, shape.drm_fourcc, shape.bytes_per_row),
+            (32, 4, crate::surface::PixelFormat::Rgba.drm_fourcc(), 256)
         );
 
         assert_eq!(r.resource_surface_port(plain).err(), Some(Error::NotExportable));
@@ -3576,19 +3612,86 @@ mod tests {
 
         let (_, shape) = r.resource_surface_port(luma).expect("the luma plane is a surface");
         assert_eq!(
-            (shape.width, shape.height, shape.format),
-            (100, 16, crate::surface::PixelFormat::R8)
+            (shape.width, shape.height, shape.drm_fourcc),
+            (100, 16, crate::surface::PixelFormat::R8.drm_fourcc())
         );
         assert!(shape.bytes_per_row >= 100, "a whole row");
         let (_, shape) = r.resource_surface_port(chroma).expect("the chroma plane is a surface");
         assert_eq!(
-            (shape.width, shape.height, shape.format),
-            (50, 8, crate::surface::PixelFormat::Rg8)
+            (shape.width, shape.height, shape.drm_fourcc),
+            (50, 8, crate::surface::PixelFormat::Rg8.drm_fourcc())
         );
         assert!(shape.bytes_per_row >= 100, "a whole row");
 
         assert_eq!(r.resource_surface_port(private).err(), Some(Error::NotExportable));
         assert_eq!(r.resource_surface_port(scanout).err(), Some(Error::NotExportable));
+    }
+
+    /// A decode target that is one resource with two planes goes to the embedder whole, as NV12,
+    /// and its next picture is settled before END_FRAME returns: the embedder reads the planes on
+    /// a queue of its own, where no barrier here stands.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_two_plane_decode_target_goes_to_the_embedder_and_then_decodes_in_step() {
+        use crate::vrend::encode::encode;
+        use crate::vrend::proto::{Command, VideoBuffer, VideoBufferHandle};
+        use crate::vrend::resource::Bind;
+        const W: u32 = 100;
+        const H: u32 = 16;
+        let _display = crate::vrend::one_display_at_a_time();
+        let (mut r, ctx, ..) = video_planes(W, H);
+        let target = ResourceHandle::new(3).unwrap();
+        let nv12 = format_named("Y8_U8V8_420_UNORM");
+        r.resource_create(
+            target,
+            ClassicArgs {
+                target: crate::vrend::pipe::TextureTarget::Texture2d,
+                format: nv12,
+                bind: Bind(Bind::SAMPLER_VIEW.0 | Bind::RENDER_TARGET.0),
+                width: W,
+                height: H,
+                depth: 1,
+                array_size: 1,
+                last_level: 0,
+                nr_samples: 0,
+                flags: crate::vrend::resource::ResourceFlags::default(),
+            },
+            Vec::new(),
+        )
+        .expect("a composite decode target");
+        r.ctx_attach_resource(ctx, target);
+        let mut wire = Vec::new();
+        encode(
+            &Command::CreateVideoBuffer(VideoBuffer {
+                handle: VideoBufferHandle(1),
+                format: nv12.wire(),
+                width: W,
+                height: H,
+                planes: vec![target],
+            }),
+            &mut wire,
+        );
+        let wire: Vec<u8> = wire.iter().flat_map(|d| d.to_le_bytes()).collect();
+        assert!(matches!(r.submit_cmd(ctx, &wire), Ok(Submitted::Done)), "accepted");
+        assert_eq!(
+            r.video_settles_at_end_frame(ctx, VideoBufferHandle(1)),
+            Some(false),
+            "nobody outside has it yet"
+        );
+
+        let id = r.resource_surface_id(target).expect("it is a surface");
+        let (port, shape) = r.resource_surface_port(target).expect("the embedder gets it");
+        assert!(port.resolves_to(id.0), "the surface the decoder writes");
+        assert_eq!(
+            (shape.width, shape.height, shape.drm_fourcc.get()),
+            (W, H, u32::from_le_bytes(*b"NV12"))
+        );
+        assert!(shape.bytes_per_row >= W, "a whole row of luma");
+        assert_eq!(
+            r.video_settles_at_end_frame(ctx, VideoBufferHandle(1)),
+            Some(true),
+            "the embedder may be reading it"
+        );
     }
 
     /// A guest's VA driver writes a picture into its shared planes with ordinary transfers
@@ -3757,14 +3860,14 @@ mod tests {
 
         let (_, shape) = r.resource_surface_port(luma).expect("the luma plane is now a surface");
         assert_eq!(
-            (shape.width, shape.height, shape.format),
-            (W, H, crate::surface::PixelFormat::R8)
+            (shape.width, shape.height, shape.drm_fourcc),
+            (W, H, crate::surface::PixelFormat::R8.drm_fourcc())
         );
         let (_, shape) =
             r.resource_surface_port(chroma).expect("the chroma plane is now a surface");
         assert_eq!(
-            (shape.width, shape.height, shape.format),
-            (W / 2, H / 2, crate::surface::PixelFormat::Rg8)
+            (shape.width, shape.height, shape.drm_fourcc),
+            (W / 2, H / 2, crate::surface::PixelFormat::Rg8.drm_fourcc())
         );
         let pitch = r.resource_surface_port(luma).expect("a surface").1.bytes_per_row as usize;
         let mut read = vec![0u8; pitch * H as usize];
