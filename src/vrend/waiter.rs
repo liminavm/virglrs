@@ -543,7 +543,7 @@ mod tests {
     /// only meaningful if it is rendering into exactly what the first one does.
     fn render_target(winsys: &Winsys, gl: &Gl) -> Arc<surface::Surface> {
         let surface =
-            Arc::new(surface::Surface::plain(W, H, PixelFormat::Bgra).expect("an IOSurface"));
+            Arc::new(surface::Surface::plain(W, H, PixelFormat::Bgra, None).expect("an IOSurface"));
         let image = winsys
             .image_from_surface(Arc::clone(&surface) as Arc<dyn surface::Held>)
             .expect("an EGL image over the surface");
@@ -703,7 +703,7 @@ mod tests {
         let gl = Gl::new(winsys.procs(), crate::vrend::features::Api::Gles(30));
 
         let surface =
-            Arc::new(surface::Surface::plain(W, H, PixelFormat::Bgra).expect("an IOSurface"));
+            Arc::new(surface::Surface::plain(W, H, PixelFormat::Bgra, None).expect("an IOSurface"));
         let image = winsys
             .image_from_surface(Arc::clone(&surface) as Arc<dyn surface::Held>)
             .expect("an EGL image over the surface");

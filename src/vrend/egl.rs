@@ -1987,8 +1987,9 @@ mod tests {
 
         let _display = crate::vrend::one_display_at_a_time();
         let winsys = Winsys::open(Flavour::Gles).expect("the surfaceless display opens");
-        let surface: Arc<dyn Held> =
-            Arc::new(Surface::planar(64, 64, PlanarFormat::BiPlanar420).expect("a planar surface"));
+        let surface: Arc<dyn Held> = Arc::new(
+            Surface::planar(64, 64, PlanarFormat::BiPlanar420, None).expect("a planar surface"),
+        );
         let id = surface.surface().id();
 
         let luma = winsys
@@ -2040,7 +2041,8 @@ mod tests {
         winsys.make_current(&ctx).expect("current");
         let gl = Gl::new(winsys.procs(), crate::vrend::features::Api::Gles(30));
 
-        let surface = Surface::planar(64, 64, PlanarFormat::BiPlanar420).expect("a planar surface");
+        let surface =
+            Surface::planar(64, 64, PlanarFormat::BiPlanar420, None).expect("a planar surface");
         assert!(surface.fill_plane(0, LUMA_BYTE), "the luma plane fills");
         assert!(surface.fill_plane(1, CHROMA_BYTE), "the chroma plane fills");
         let surface: Arc<dyn Held> = Arc::new(surface);

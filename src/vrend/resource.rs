@@ -2270,26 +2270,27 @@ fn mint_planes(winsys: &Winsys, features: &Features, budget: &Classic, a: &Args)
     // Named once: the surface is cut to this layout and the planes are read back by it, and a
     // second statement of it is the pair that drifts.
     let planar = PlanarFormat::BiPlanar420;
-    let surface = match Surface::planar(a.width, a.height, planar) {
-        Ok(surface) => {
-            // Charged with the surface it pays for, and with what the surface actually cost:
-            // there is no requested byte count on this path -- `Args` is an extent and a format --
-            // so the figure comes from the allocation, after it, and never from a second estimate
-            // that could disagree with it. The charge rides inside the `Arc`, so the two plane
-            // images below share one and the bytes are billed once.
-            let charge = budget.charge("planar IOSurface", surface.alloc_size());
-            Arc::new(Charged::new(surface, charge))
-        }
-        Err(e) => {
-            eprintln!(
-                "[virglrs] vrend: no planar IOSurface for a {}x{} {} target ({e:?})",
-                a.width,
-                a.height,
-                a.format.name()
-            );
-            return None;
-        }
-    };
+    let surface =
+        match Surface::planar(a.width, a.height, planar, budget.callbacks().publisher.as_ref()) {
+            Ok(surface) => {
+                // Charged with the surface it pays for, and with what the surface actually cost:
+                // there is no requested byte count on this path -- `Args` is an extent and a format --
+                // so the figure comes from the allocation, after it, and never from a second estimate
+                // that could disagree with it. The charge rides inside the `Arc`, so the two plane
+                // images below share one and the bytes are billed once.
+                let charge = budget.charge("planar IOSurface", surface.alloc_size());
+                Arc::new(Charged::new(surface, charge))
+            }
+            Err(e) => {
+                eprintln!(
+                    "[virglrs] vrend: no planar IOSurface for a {}x{} {} target ({e:?})",
+                    a.width,
+                    a.height,
+                    a.format.name()
+                );
+                return None;
+            }
+        };
     // Both planes of the one surface, each holding its own share of it: the surface outlives
     // whichever image is dropped last.
     let plane = |which| match winsys.image_from_surface_plane(Arc::clone(&surface) as _, which) {
@@ -2398,7 +2399,12 @@ fn plane_image(winsys: &Winsys, budget: &Classic, a: &Args, format: PixelFormat)
     if said.only_refused() {
         return None;
     }
-    let surface = match Surface::plain(a.width, a.height, format) {
+    let surface = match Surface::plain(
+        a.width,
+        a.height,
+        format,
+        budget.callbacks().publisher.as_ref(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
@@ -2557,7 +2563,12 @@ fn mint_surface(winsys: &Winsys, features: &Features, budget: &Classic, a: &Args
     if plane.is_some() {
         return plane_image(winsys, budget, a, format);
     }
-    let surface = match Surface::plain(a.width, a.height, format) {
+    let surface = match Surface::plain(
+        a.width,
+        a.height,
+        format,
+        budget.callbacks().publisher.as_ref(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(

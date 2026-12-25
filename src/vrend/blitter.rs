@@ -1004,7 +1004,8 @@ mod tests {
             Blitter::open(&winsys, &gl, version, &ctx).expect("the blitter's context opens");
 
         let convert = |blitter: &mut Blitter, luma: u8| -> [u8; 4] {
-            let surface = Surface::planar(W, H, PlanarFormat::BiPlanar420).expect("a surface");
+            let surface =
+                Surface::planar(W, H, PlanarFormat::BiPlanar420, None).expect("a surface");
             assert!(surface.fill_plane(0, luma), "the luma plane fills");
             // 128 in both chroma components is neutral: the picture is grey whatever Y is, so
             // any colour in the readback is the conversion's own doing.

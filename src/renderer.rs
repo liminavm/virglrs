@@ -9,6 +9,7 @@
 
 use crate::abi::{GuestIov, VmmPtr};
 use crate::config::{CapsetId, Config};
+use crate::embedder::Embedder;
 use crate::fence::{FenceSink, Retirement};
 use crate::guest_mem::{GuestMap, Iov, PixelSource};
 use crate::ids::{
@@ -868,22 +869,17 @@ impl Renderer {
     /// Bring up the renderers the config asks for. vrend needs a GL context on the calling
     /// thread, and a host that cannot give it one is a host this renderer cannot serve the
     /// classic protocol on -- so that is a failure to initialise, as it is in the C.
-    /// `contexts` is where vrend's GL contexts come from. `None` is this renderer's own
-    /// surfaceless display, which is what a host with no GL of its own wants; an embedder that
-    /// draws the scanout itself passes its factory, so that the names it is handed are names in
-    /// its own share group. See [`vrend::egl::GlContexts`].
-    pub fn new(
-        fences: Box<dyn FenceSink>,
-        config: Config,
-        contexts: Option<Box<dyn vrend::egl::GlContexts>>,
-    ) -> Result<Renderer, vrend::vrend::InitError> {
+    /// Everything the embedder has a say in comes in `embedder`: see [`Embedder`].
+    pub fn new(embedder: Embedder, config: Config) -> Result<Renderer, vrend::vrend::InitError> {
+        let Embedder { fences, contexts, callbacks } = embedder;
         // Before either arm, and once: a build serving only classic has a cap too, and two
         // ledgers would be two answers to the one question the cap is asked.
-        Renderer::with_budget(fences, config, contexts, crate::budget::Budget::from_env())
+        Renderer::with_budget(fences, config, contexts, crate::budget::Budget::from_env(callbacks))
     }
 
     /// [`Renderer::new`] with the budget given rather than the one configured -- the tests' way
-    /// to a cap, for the reason [`crate::budget::Budget::with_cap`] gives.
+    /// to a cap, for the reason [`crate::budget::Budget::with_cap`] gives. The callbacks are the
+    /// budget's.
     fn with_budget(
         fences: Box<dyn FenceSink>,
         config: Config,
@@ -1211,11 +1207,17 @@ impl Renderer {
     ) -> Result<crate::metal::SurfacePort, Error> {
         let SurfaceShape { width, height, format, bytes_per_row } = shape;
         self.free_handle(handle)?;
-        let surface = crate::metal::Surface::scanout(width, height, format, bytes_per_row)
-            .map_err(|e| {
-                eprintln!("[virglrs] resource {handle}: no {width}x{height} surface: {e:?}");
-                Error::SurfaceRefused
-            })?;
+        let surface = crate::metal::Surface::scanout(
+            width,
+            height,
+            format,
+            bytes_per_row,
+            self.budget.callbacks().publisher.as_ref(),
+        )
+        .map_err(|e| {
+            eprintln!("[virglrs] resource {handle}: no {width}x{height} surface: {e:?}");
+            Error::SurfaceRefused
+        })?;
         if surface.bytes_per_row() != bytes_per_row {
             eprintln!(
                 "[virglrs] resource {handle}: IOSurface laid {width}x{height} out at {} bytes a \
@@ -2704,7 +2706,7 @@ impl Renderer {
         {
             // Rendered out of this process and finished before the flush: no queue here to order
             // the copy on, and nothing to order it against. The embedder's GPU makes it.
-            let copier = venus::present_copy::copier().ok_or(CopyRefused::NotOrderable)?;
+            let copier = self.budget.callbacks().copier.clone().ok_or(CopyRefused::NotOrderable)?;
             let src = self.resource_storage(handle).ok_or(CopyRefused::NotOrderable)?;
             let job = self.embedder_copies.job(scanout, src)?;
             let job = venus::present_copy::CopyJob::new(job, fence, self.fences.handle());
@@ -2942,7 +2944,7 @@ mod tests {
     }
 
     fn renderer(config: Config) -> Renderer {
-        Renderer::new(Box::new(NoSink), config, None).expect("no vrend is asked for")
+        Renderer::new(Embedder::new(Box::new(NoSink)), config).expect("no vrend is asked for")
     }
 
     /// An embedder's surface is presented through a copy the embedder makes, into a surface of
@@ -2952,7 +2954,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn an_embedder_surface_is_presented_through_the_embedders_copy() {
-        use crate::venus::present_copy::{Copier, CopyJob, CopyRefused, set_copier};
+        use crate::embedder::Callbacks;
+        use crate::venus::present_copy::{Copier, CopyJob, CopyRefused};
         use std::sync::mpsc::{Sender, channel};
 
         struct Presents(Sender<u64>);
@@ -2971,32 +2974,37 @@ mod tests {
             }
         }
 
-        let (tx, presents) = channel();
-        let mut r = Renderer::new(Box::new(Presents(tx)), Config::default(), None)
-            .expect("no vrend is asked for");
+        let shape = SurfaceShape {
+            width: 64,
+            height: 8,
+            format: crate::surface::PixelFormat::Bgra,
+            bytes_per_row: 256,
+        };
         let surface = ResourceHandle::new(1).unwrap();
-        r.resource_create_surface(
-            surface,
-            SurfaceShape {
-                width: 64,
-                height: 8,
-                format: crate::surface::PixelFormat::Bgra,
-                bytes_per_row: 256,
-            },
-        )
-        .expect("an embedder's surface");
         let scanout = crate::ids::ScanoutId(0);
         let wait = std::time::Duration::from_secs(5);
 
-        set_copier(None);
+        let mut bare = Renderer::new(Embedder::new(Box::new(NoSink)), Config::default())
+            .expect("no vrend is asked for");
+        bare.resource_create_surface(surface, shape).expect("an embedder's surface");
+
+        let (tx, presents) = channel();
+        let (jobs_tx, jobs) = channel();
+        let callbacks = Callbacks {
+            copier: Some(Arc::new(Later(std::sync::Mutex::new(jobs_tx)))),
+            ..Callbacks::default()
+        };
+        let embedder = Embedder { callbacks, ..Embedder::new(Box::new(Presents(tx))) };
+        let mut r = Renderer::new(embedder, Config::default()).expect("no vrend is asked for");
+        r.resource_create_surface(surface, shape).expect("an embedder's surface");
+
+        // Asked with the other renderer's copier there: a copier is its own renderer's.
         assert_eq!(
-            r.resource_present_copy(surface, scanout, FenceId(1)),
+            bare.resource_present_copy(surface, scanout, FenceId(1)),
             Err(CopyRefused::NotOrderable),
             "no copier, no copy"
         );
 
-        let (jobs_tx, jobs) = channel();
-        set_copier(Some(Arc::new(Later(std::sync::Mutex::new(jobs_tx)))));
         let own = r.resource_surface_id(surface).expect("its own surface");
         let shown = r.resource_present_copy(surface, scanout, FenceId(7)).expect("a copy");
         assert_ne!(shown, own, "the display is handed a copy, not the guest's surface");
@@ -3014,7 +3022,59 @@ mod tests {
         r.resource_present_copy(surface, scanout, FenceId(8)).expect("a second copy");
         drop(jobs.recv_timeout(wait).expect("the copier was asked"));
         assert_eq!(presents.recv_timeout(wait), Ok(8), "a dropped copy still retires");
-        set_copier(None);
+    }
+
+    /// A surface goes to the publisher of the renderer that minted it, the copy it is presented
+    /// as included, and another renderer's in the same process hears of neither.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_surface_is_published_to_its_own_renderers_embedder() {
+        use crate::embedder::Callbacks;
+        use crate::metal::{Publisher, SurfacePort};
+        use crate::venus::present_copy::{Copier, CopyJob};
+
+        #[derive(Default)]
+        struct Heard(std::sync::Mutex<Vec<u32>>);
+        impl Publisher for Heard {
+            fn publish(&self, id: u32, _: SurfacePort) {
+                self.0.lock().unwrap().push(id);
+            }
+            fn release(&self, _: u32) {}
+        }
+        struct Done;
+        impl Copier for Done {
+            fn copy(&self, job: CopyJob) {
+                job.finish(true);
+            }
+        }
+
+        let heard = [Arc::new(Heard::default()), Arc::new(Heard::default())];
+        let mut renderers = heard.each_ref().map(|heard| {
+            let callbacks = Callbacks {
+                publisher: Some(heard.clone()),
+                copier: Some(Arc::new(Done)),
+                ..Callbacks::default()
+            };
+            let embedder = Embedder { callbacks, ..Embedder::new(Box::new(NoSink)) };
+            Renderer::new(embedder, Config::default()).expect("no vrend is asked for")
+        });
+        let surface = ResourceHandle::new(1).unwrap();
+        let shape = SurfaceShape {
+            width: 64,
+            height: 8,
+            format: crate::surface::PixelFormat::Bgra,
+            bytes_per_row: 256,
+        };
+        let [first, second] = &mut renderers;
+        first.resource_create_surface(surface, shape).expect("an embedder's surface");
+        second.resource_create_surface(surface, shape).expect("an embedder's surface");
+        let shown = first
+            .resource_present_copy(surface, crate::ids::ScanoutId(0), FenceId(1))
+            .expect("a copy");
+
+        let own = |r: &mut Renderer| r.resource_surface_id(surface).expect("its own surface").0;
+        assert_eq!(*heard[0].0.lock().unwrap(), [own(first), shown.0]);
+        assert_eq!(*heard[1].0.lock().unwrap(), [own(second)]);
     }
 
     /// A reset frees every handle, vrend's half of them included.
@@ -3029,9 +3089,11 @@ mod tests {
     #[test]
     fn a_reset_frees_the_handles_vrend_held() {
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
 
         let ctx = ContextId::new(1).expect("a context id");
         let handle = ResourceHandle::new(1).expect("a handle");
@@ -3079,16 +3141,15 @@ mod tests {
 
         let _display = crate::vrend::one_display_at_a_time();
         let mut r = Renderer::new(
-            Box::new(NoSink),
+            Embedder::new(Box::new(NoSink)),
             Config { vrend: true, venus: true, ..Config::default() },
-            None,
         )
         .expect("vrend comes up");
         let one = ContextId::new(1).unwrap();
         r.context_create(one, CapsetId::Venus, "client".into()).expect("a fresh id");
 
         let surface =
-            crate::surface::Surface::scanout(64, 8, crate::surface::PixelFormat::Bgra, 256)
+            crate::surface::Surface::scanout(64, 8, crate::surface::PixelFormat::Bgra, 256, None)
                 .expect("the system minted a surface");
         let account = Account::for_test(None);
         let share = Storage::minted_for_test(surface, &account);
@@ -3134,9 +3195,11 @@ mod tests {
     #[test]
     fn a_present_is_only_fenceable_when_one_context_could_have_drawn_it() {
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
 
         let one = ContextId::new(1).expect("a context id");
         let two = ContextId::new(2).expect("a context id");
@@ -3189,9 +3252,11 @@ mod tests {
     #[test]
     fn a_transfer_on_a_context_the_resource_is_not_attached_to_is_refused_as_such() {
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
         let ctx = ContextId::new(1).expect("a context id");
         r.context_create(ctx, CapsetId::Virgl, "reading".into()).expect("a context");
         let res = ResourceHandle::new(1).expect("a handle");
@@ -3455,7 +3520,7 @@ mod tests {
         let window = ResourceHandle::new(1).unwrap();
         let plain = ResourceHandle::new(2).unwrap();
 
-        let surface = Surface::plain(800, 600, PixelFormat::Bgra).expect("the system minted");
+        let surface = Surface::plain(800, 600, PixelFormat::Bgra, None).expect("the system minted");
         let (addr, extent) = (surface.host_addr(), surface.alloc_size());
         // A share of a real surface, which is what vrend's EGL image holds. No EGL here: the
         // image is how the classic side comes by the share, not what makes it one.
@@ -3515,9 +3580,11 @@ mod tests {
     #[test]
     fn a_resources_surface_goes_to_the_embedder_with_its_shape() {
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
         let args = |bind| ClassicArgs {
             target: crate::vrend::pipe::TextureTarget::Texture2d,
             format: crate::vrend::proto::Format::from_wire(1).expect("B8G8R8A8_UNORM"),
@@ -3578,9 +3645,11 @@ mod tests {
     fn a_shared_video_plane_goes_to_the_embedder_as_a_surface_of_its_own() {
         use crate::vrend::resource::Bind;
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
         if skips_without_plane_surfaces(
             &r,
             "a_shared_video_plane_goes_to_the_embedder_as_a_surface_of_its_own",
@@ -3729,9 +3798,11 @@ mod tests {
         const W: u32 = 100;
         const H: u32 = 16;
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
         let ctx = ContextId::new(1).unwrap();
         r.context_create(ctx, CapsetId::Virgl, "va".into()).expect("a context");
         if skips_without_plane_surfaces(
@@ -3809,9 +3880,11 @@ mod tests {
         const W: u32 = 112;
         const H: u32 = 16;
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
         let ctx = ContextId::new(1).unwrap();
         r.context_create(ctx, CapsetId::Virgl, "va".into()).expect("a context");
         if skips_without_plane_surfaces(&r, "a_video_buffers_planes_become_surfaces") {
@@ -3926,9 +3999,11 @@ mod tests {
     /// as players make them: a plain R8 luma and RG8 chroma texture, attached to the context.
     #[cfg(target_os = "macos")]
     fn video_planes(w: u32, h: u32) -> (Renderer, ContextId, ResourceHandle, ResourceHandle) {
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
         let ctx = ContextId::new(1).unwrap();
         r.context_create(ctx, CapsetId::Virgl, "va".into()).expect("a context");
         let (luma, chroma) = (ResourceHandle::new(1).unwrap(), ResourceHandle::new(2).unwrap());
@@ -4123,9 +4198,11 @@ mod tests {
         use crate::vrend::proto::Command;
 
         let _display = crate::vrend::one_display_at_a_time();
-        let mut r =
-            Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                .expect("vrend comes up");
+        let mut r = Renderer::new(
+            Embedder::new(Box::new(NoSink)),
+            Config { vrend: true, ..Config::default() },
+        )
+        .expect("vrend comes up");
         let compositor = ContextId::new(1).unwrap();
         r.context_create(compositor, CapsetId::Virgl, "compositor".into()).expect("a context");
         let window = ResourceHandle::new(1).unwrap();
@@ -4220,9 +4297,11 @@ mod tests {
             bytes_per_row: 256,
         };
         let fresh = |with_surface: bool| {
-            let mut r =
-                Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                    .expect("vrend comes up");
+            let mut r = Renderer::new(
+                Embedder::new(Box::new(NoSink)),
+                Config { vrend: true, ..Config::default() },
+            )
+            .expect("vrend comes up");
             r.context_create(compositor, CapsetId::Virgl, "compositor".into()).expect("a context");
             if with_surface {
                 r.resource_create_surface(window, shape).expect("a surface");
@@ -4309,9 +4388,11 @@ mod tests {
             bytes_per_row: 256,
         };
         let fresh = |with_surface: bool| {
-            let mut r =
-                Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                    .expect("vrend comes up");
+            let mut r = Renderer::new(
+                Embedder::new(Box::new(NoSink)),
+                Config { vrend: true, ..Config::default() },
+            )
+            .expect("vrend comes up");
             r.context_create(compositor, CapsetId::Virgl, "compositor".into()).expect("a context");
             if with_surface {
                 r.resource_create_surface(window, shape).expect("a surface");
@@ -4399,9 +4480,11 @@ mod tests {
             bytes_per_row: 256,
         };
         let fresh = || {
-            let mut r =
-                Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                    .expect("vrend comes up");
+            let mut r = Renderer::new(
+                Embedder::new(Box::new(NoSink)),
+                Config { vrend: true, ..Config::default() },
+            )
+            .expect("vrend comes up");
             r.context_create(holder, CapsetId::Virgl, "holder".into()).expect("a context");
             r.context_create(other, CapsetId::Virgl, "other".into()).expect("a context");
             r
@@ -4478,9 +4561,11 @@ mod tests {
         /// makes them before it feeds a journal.
         fn new(alive: &[u32]) -> Rebuild {
             use crate::vrend::resource::Bind;
-            let mut r =
-                Renderer::new(Box::new(NoSink), Config { vrend: true, ..Config::default() }, None)
-                    .expect("vrend comes up");
+            let mut r = Renderer::new(
+                Embedder::new(Box::new(NoSink)),
+                Config { vrend: true, ..Config::default() },
+            )
+            .expect("vrend comes up");
             r.context_create(Self::ctx(), CapsetId::Virgl, "client".into()).expect("a context");
             for id in alive {
                 if *id == Self::WINDOW {
@@ -4669,7 +4754,8 @@ mod tests {
     #[test]
     fn a_context_with_nothing_is_not_one_that_cannot_be_taken() {
         use crate::snapshot::{Captured, NotSnapshottable};
-        let mut r = Renderer::new(Box::new(NoSink), Config::default(), None).expect("bare");
+        let mut r =
+            Renderer::new(Embedder::new(Box::new(NoSink)), Config::default()).expect("bare");
         let id = |n| ContextId::new(n).unwrap();
         r.context_create(id(1), CapsetId::from_raw(9), "stranger".into()).expect("a context");
         r.context_create(id(2), CapsetId::Drm, "native".into()).expect("a context");
@@ -4881,9 +4967,8 @@ mod tests {
 
         let _display = crate::vrend::one_display_at_a_time();
         let mut r = Renderer::new(
-            Box::new(NoSink),
+            Embedder::new(Box::new(NoSink)),
             Config { vrend: true, venus: true, ..Config::default() },
-            None,
         )
         .expect("vrend comes up");
         let compositor = ContextId::new(1).unwrap();
@@ -5017,7 +5102,7 @@ mod tests {
         let blob = ResourceHandle::new(1).unwrap();
 
         let surface =
-            crate::surface::Surface::scanout(64, 8, crate::surface::PixelFormat::Bgra, 256)
+            crate::surface::Surface::scanout(64, 8, crate::surface::PixelFormat::Bgra, 256, None)
                 .expect("the system minted a surface");
         let account = crate::budget::Account::for_test(None);
         let share = Storage::minted_for_test(surface, &account);

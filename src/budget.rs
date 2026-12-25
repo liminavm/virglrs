@@ -55,6 +55,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use crate::embedder::Callbacks;
 use crate::ids::ContextId;
 use crate::threads::Threads;
 use crate::venus::vkr::ContextKey;
@@ -115,6 +116,9 @@ pub struct Budget {
     heaps: Mutex<[HeapTrace; MAX_HEAPS]>,
     /// The other thing a guest can use up. See [`crate::threads`].
     threads: Threads,
+    /// Who the embedder wants told. It is not memory; it is here because what is minted or
+    /// decoded has to reach it, and every place that mints or decodes is charged through this.
+    callbacks: Callbacks,
 }
 
 /// Heaps a `VkPhysicalDeviceMemoryProperties` can describe, and so the width of the budget
@@ -409,6 +413,11 @@ impl Account {
         &self.threads
     }
 
+    /// Who the embedder wants told of what this context mints.
+    pub fn callbacks(&self) -> &Callbacks {
+        self.budget.callbacks()
+    }
+
     /// Whether a refusal should stop this context. See the module doc for why it must, by default.
     pub fn kills_context(&self) -> bool {
         self.budget.kills_context()
@@ -527,6 +536,11 @@ impl Classic {
         self.budget.threads()
     }
 
+    /// Who the embedder wants told of what classic mints and decodes.
+    pub fn callbacks(&self) -> &Callbacks {
+        self.budget.callbacks()
+    }
+
     /// Take `size` bytes for classic. Infallible by design -- see the type's doc.
     pub fn charge(&self, what: &'static str, size: u64) -> Charge {
         let mut ledger = self.budget.ledger.lock().expect("the budget ledger");
@@ -588,7 +602,7 @@ impl Budget {
     /// Unset or zero is accounting with no cap, so a bare virglrenderer and every replay are
     /// unaffected. A value that is not a number is a misconfiguration worth saying out loud
     /// rather than silently running uncapped -- but not worth refusing to start over.
-    pub fn from_env() -> Arc<Budget> {
+    pub fn from_env(callbacks: Callbacks) -> Arc<Budget> {
         let cap = match std::env::var(CAP_ENV) {
             Err(_) => None,
             Ok(v) => match v.trim().parse::<u64>() {
@@ -625,18 +639,23 @@ impl Budget {
         if let Some(every) = census {
             eprintln!("[virglrs] {GRAMMAR}: census every {} s", every.as_secs());
         }
-        Budget::new(cap, soft, trace, census)
+        Budget::new(cap, soft, trace, census, callbacks)
     }
 
     /// A budget with the cap given rather than the one configured. The tests' way in: reading the
     /// environment from a test would make every other test in the process depend on it.
     pub fn with_cap(cap: Option<u64>, soft: bool) -> Arc<Budget> {
-        Budget::new(cap, soft, false, None)
+        Budget::new(cap, soft, false, None, Callbacks::default())
     }
 
     /// Where every thread a guest asks for comes from.
     pub fn threads(&self) -> &Threads {
         &self.threads
+    }
+
+    /// Who the embedder wants told.
+    pub fn callbacks(&self) -> &Callbacks {
+        &self.callbacks
     }
 
     /// One with no cap on its bytes, that starts at most `threads` threads.
@@ -650,7 +669,7 @@ impl Budget {
     /// A budget that reports on a timer, for a test that wants the sampling path taken.
     #[cfg(test)]
     fn with_census(cap: Option<u64>, every: std::time::Duration) -> Arc<Budget> {
-        Budget::new(cap, false, false, Some(every))
+        Budget::new(cap, false, false, Some(every), Callbacks::default())
     }
 
     /// As [`Budget::with_cap`], saying also whether every budget answer is traced and how often
@@ -660,6 +679,7 @@ impl Budget {
         soft: bool,
         trace: bool,
         census: Option<std::time::Duration>,
+        callbacks: Callbacks,
     ) -> Arc<Budget> {
         Arc::new(Budget {
             cap,
@@ -669,6 +689,7 @@ impl Budget {
             ledger: Mutex::new(Ledger::new()),
             heaps: Mutex::new([HeapTrace::default(); MAX_HEAPS]),
             threads: Threads::default(),
+            callbacks,
         })
     }
 
@@ -971,8 +992,9 @@ mod tests {
     fn a_charged_share_is_credited_by_its_last_holder_and_not_its_first() {
         let budget = Budget::with_cap(None, false);
         let classic = Classic::open(&budget);
-        let surface = crate::surface::Surface::plain(64, 64, crate::surface::PixelFormat::Bgra)
-            .expect("minted");
+        let surface =
+            crate::surface::Surface::plain(64, 64, crate::surface::PixelFormat::Bgra, None)
+                .expect("minted");
         let id = surface.id();
         let bytes = surface.alloc_size();
         assert!(bytes >= 64 * 64 * 4, "a 64x64 BGRA surface is at least its pixels");

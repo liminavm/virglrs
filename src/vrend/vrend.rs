@@ -629,9 +629,10 @@ impl Vrend {
     pub fn plane_surface_refusal(&self) -> Option<String> {
         use crate::surface::{PixelFormat, Surface};
         [PixelFormat::R8, PixelFormat::Rg8].into_iter().find_map(|format| {
-            let made = Surface::plain(16, 16, format).map_err(|e| format!("{e:?}")).and_then(|s| {
-                self.winsys.image_from_surface(Arc::new(s)).map_err(|e| e.to_string())
-            });
+            let made =
+                Surface::plain(16, 16, format, None).map_err(|e| format!("{e:?}")).and_then(|s| {
+                    self.winsys.image_from_surface(Arc::new(s)).map_err(|e| e.to_string())
+                });
             made.err().map(|e| format!("the host GL takes no {format:?} IOSurface ({e})"))
         })
     }
@@ -2807,7 +2808,7 @@ mod tests {
         let ctx = ClassicCtx::for_test(ContextId::new(1).expect("a context id"));
         v.context_create(ctx, &AllAttached).expect("a context");
 
-        let surface = crate::metal::Surface::scanout(64, 8, surface::PixelFormat::Bgra, 256)
+        let surface = crate::metal::Surface::scanout(64, 8, surface::PixelFormat::Bgra, 256, None)
             .expect("the system minted a surface");
         let held: Arc<dyn surface::Held> = Arc::new(surface);
         let res = ResourceHandle::new(1).expect("a resource handle is non-zero");

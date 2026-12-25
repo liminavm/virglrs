@@ -38,7 +38,7 @@ un-vendoring venus-protocol), across 172 commits.
 
 limina's libkrun fork compiles this crate in and calls its Rust API; no libkrun code calls a
 `virgl_renderer_*` symbol. `rutabaga_gfx/src/virgl_renderer.rs` holds a `Renderer` and names
-the rest of the contract in its signatures: the id newtypes, `Config`, `FenceSink`, the blob
+the rest of the contract in its signatures: the id newtypes, `Config`, `Embedder`, the blob
 and classic resource descriptions, and venus's `Submitted`, `Wait` and `Answered`, which carry a
 batch that suspended on a driver wait back to the VMM and its answer back in. The IOSurface
 handover is `metal::republish`. A snapshot is `Renderer::context_snapshot`, one call per context:
@@ -52,7 +52,7 @@ leg has, so both legs are driven through it. `harness/abi/symbols.txt` and
 layouts as well as symbols -- a layout mismatch compiles clean and corrupts at runtime.
 
 Behavioural contract, not just signatures: venus fences retire **asynchronously** through the
-`FenceSink` the VMM installs, or the guest hangs in `vkQueueWaitIdle`. Asynchronously is not
+`FenceSink` the VMM gives, or the guest hangs in `vkQueueWaitIdle`. Asynchronously is not
 enough on its own: a fence on a ring the guest bound a queue to must also retire only once that
 queue has *finished*, which is what an empty `vkQueueSubmit` carrying a real `VkFence` buys.
 Retired on arrival it says the work is done when it has only been submitted, and a guest that

@@ -17,7 +17,7 @@ Process: limina's `docs/reviews/README.md`. The reviewers and verifiers read cod
 | A3 | Replay recreates a destroyed image or buffer without its memory bind, then uses it | mismatch | medium | partly | fixed in cb9122a |
 | A4 | `journal_export` answers `None` for four different things, so a snapshot can be written without the GPU state it needs | design-change | low | partly | fixed in the commit that adds this line: `context_snapshot`, one per context, in separate parts so that replay keeps its order and memory is still streamed. A poisoned context is taken and reported, not refused: a restore that lacks one context fails for the whole session |
 | A5 | The native-context layer is not yet split where the second backend needs it, and its waits hold the whole renderer | design-change | low | partly | left until the i915 backend starts |
-| A6 | Three embedder callbacks are process-wide statics beside a renderer that is otherwise an owned root | design-change | low | confirmed | agreed: one Embedder value given to Renderer::new |
+| A6 | Three embedder callbacks are process-wide statics beside a renderer that is otherwise an owned root | design-change | low | confirmed | fixed in the commit that adds this line: `Renderer::new` takes one `Embedder`; only the registry `republish` reads stays process-wide, as design.md records |
 | A7 | The venus ring path copies each recorded command twice and walks ten tree levels' worth of lookups per draw | cleanup | low | confirmed | the copies in 98aca17; the lookups per draw are left until a measurement asks |
 | A8 | The 'Owed' list and the crate's own status text describe work that is done, and omit what is really owed | cleanup | low | confirmed | fixed in 1eaed06 |
 | T1 | A guest can abort the worker by creating rings, contexts or video codecs until a thread will not start | bug | high | confirmed | fixed in 66c1276; a limit for each context in the commit that adds this line |
@@ -26,7 +26,7 @@ Process: limina's `docs/reviews/README.md`. The reviewers and verifiers read cod
 | T4 | The journal export now leaves out objects over freed resources, but design.md and the webgl rebuild pin still describe them as dropped | mismatch | medium | confirmed | fixed in 1eaed06 |
 | T5 | The list of deliberate differences from the C is missing most of the differences the code and harness call deliberate | mismatch | medium | confirmed | fixed in 1eaed06 |
 | T6 | Design and harness documents state as current several things the code has changed | mismatch | low | confirmed | fixed in 1eaed06 |
-| T7 | Two more process-wide mutable hooks were added where the Renderer could own them | design-change | low | partly | agreed, with A6 |
+| T7 | Two more process-wide mutable hooks were added where the Renderer could own them | design-change | low | partly | fixed with A6 |
 
 ## Overall
 

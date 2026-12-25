@@ -27,7 +27,7 @@
 //! **An embedder's surface** (the Metal transport's scanouts, `Backing::Embedder`) is rendered
 //! out of this process, and its renderer finished the frame before the flush arrived: the guest
 //! waits for its work before it flushes. Its copy needs no ordering, only a GPU, and this crate
-//! has none to blit with, so the embedder installs one ([`set_copier`]). It is taken into a ring
+//! has none to blit with, so the embedder lends one ([`Copier`]). It is taken into a ring
 //! of the renderer's own, slots chosen as above, and the fence retires when the embedder says
 //! the copy is done: a guest held on its flush waits for one blit, not for the display.
 //!
@@ -38,7 +38,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::ids::{FenceId, ScanoutId, SurfaceId};
@@ -230,18 +230,6 @@ pub trait Copier: Send + Sync {
     fn copy(&self, job: CopyJob);
 }
 
-static COPIER: RwLock<Option<Arc<dyn Copier>>> = RwLock::new(None);
-
-/// Install the copier embedder surfaces are presented through, or take it out. Without one an
-/// embedder surface gets no copy.
-pub fn set_copier(copier: Option<Arc<dyn Copier>>) {
-    *COPIER.write().unwrap_or_else(|e| e.into_inner()) = copier;
-}
-
-pub(crate) fn copier() -> Option<Arc<dyn Copier>> {
-    COPIER.read().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
 /// One embedder surface's copy, from the moment it is handed to the [`Copier`] until it is done.
 ///
 /// Dropped without [`Self::finish`] -- a copier that lost it -- it still retires the fence: a
@@ -332,7 +320,7 @@ mod tests {
     use crate::surface::PixelFormat;
 
     fn scanout(account: &Account, width: u32, height: u32) -> Storage {
-        let surface = Surface::scanout(width, height, PixelFormat::Bgra, width * 4)
+        let surface = Surface::scanout(width, height, PixelFormat::Bgra, width * 4, None)
             .expect("the system minted a surface");
         Storage::minted_for_test(surface, account)
     }

@@ -38,7 +38,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::ids::SurfaceId;
 use crate::surface::PlaneShape;
@@ -402,12 +402,21 @@ impl Surface {
         height: u32,
         format: PixelFormat,
         bytes_per_row: u32,
+        publisher: Option<&Arc<dyn Publisher>>,
     ) -> Result<Surface, SurfaceError> {
-        Self::linear(width, height, format.bytes_per_element(), bytes_per_row, format.fourcc())
+        Self::linear(
+            width,
+            height,
+            format.bytes_per_element(),
+            bytes_per_row,
+            format.fourcc(),
+            publisher,
+        )
     }
 
     /// Mint a surface laid out exactly like `like`: same size, pixel format and row pitch, so its
-    /// bytes can be copied from `like`'s as one block. What a presented frame is copied into.
+    /// bytes can be copied from `like`'s as one block, and handed to whoever `like` was. What a
+    /// presented frame is copied into.
     pub fn scanout_like(like: &Surface) -> Result<Surface, SurfaceError> {
         // SAFETY: we hold a reference to `like`; these read immutable creation-time properties.
         let (bytes_per_element, fourcc) = unsafe {
@@ -419,6 +428,7 @@ impl Surface {
             u32::try_from(bytes_per_element).map_err(|_| SurfaceError::Refused)?,
             like.bytes_per_row(),
             fourcc,
+            like.publisher.as_ref(),
         )
     }
 
@@ -429,6 +439,7 @@ impl Surface {
         bytes_per_element: u32,
         bytes_per_row: u32,
         fourcc: u32,
+        publisher: Option<&Arc<dyn Publisher>>,
     ) -> Result<Surface, SurfaceError> {
         // A surface with no pixels has no storage, and IOSurface's own refusal of one arrives as
         // a null with no reason attached. Name it here instead.
@@ -439,9 +450,7 @@ impl Surface {
             return Err(SurfaceError::NoPitch);
         }
 
-        // Read once, so the surface is global exactly when it is not handed over.
-        let publisher = publisher();
-        let global = global_for(publisher.as_ref());
+        let global = global_for(publisher);
 
         // SAFETY: the statics are the framework's exported property keys, and every value is a
         // `CFNumber` this call makes and releases below. `CFDictionaryCreate` copies the array and
@@ -496,7 +505,7 @@ impl Surface {
         NonNull::new(surface.cast_mut())
             .map(|surface| {
                 Surface { surface, publisher: None, lent: Default::default() }
-                    .handed_over(publisher)
+                    .handed_over(publisher.cloned())
             })
             .ok_or(SurfaceError::Refused)
     }
@@ -510,9 +519,14 @@ impl Surface {
     /// pitch. IOSurface may still lay the rows out its own way; unlike the venus path, a
     /// mismatch is not fatal, because refusing the surface would take every shared buffer down
     /// with it. It is reported instead, once, as the only warning an importer's shear will get.
-    pub fn plain(width: u32, height: u32, format: PixelFormat) -> Result<Surface, SurfaceError> {
+    pub fn plain(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        publisher: Option<&Arc<dyn Publisher>>,
+    ) -> Result<Surface, SurfaceError> {
         let pitch = format.linear_pitch(width).ok_or(SurfaceError::NoPitch)?;
-        let surface = Surface::scanout(width, height, format, pitch)?;
+        let surface = Surface::scanout(width, height, format, pitch, publisher)?;
         if surface.bytes_per_row() != pitch {
             eprintln!(
                 "[virglrs] IOSurface overrode the row pitch (asked {pitch}, got {}) for \
@@ -546,7 +560,12 @@ impl Surface {
     ///
     /// `None` from [`PlanarFormat::planes`] when there is no Metal device to ask for the
     /// alignment; a pitch is not something to guess at.
-    pub fn planar(width: u32, height: u32, format: PlanarFormat) -> Result<Surface, SurfaceError> {
+    pub fn planar(
+        width: u32,
+        height: u32,
+        format: PlanarFormat,
+        publisher: Option<&Arc<dyn Publisher>>,
+    ) -> Result<Surface, SurfaceError> {
         if width == 0 || height == 0 {
             return Err(SurfaceError::ZeroExtent);
         }
@@ -555,8 +574,7 @@ impl Surface {
             .last()
             .and_then(|last| last.offset.checked_add(last.bytes_per_row.checked_mul(last.height)?))
             .ok_or(SurfaceError::NoPitch)?;
-        let publisher = publisher();
-        let global = global_for(publisher.as_ref());
+        let global = global_for(publisher);
 
         // SAFETY: every object below is one this call creates and owns; each guard releases its
         // own reference on the way out, and the containers retain what they hold, so the guards
@@ -666,7 +684,7 @@ impl Surface {
                 return Err(SurfaceError::Overridden);
             }
         }
-        Ok(surface.handed_over(publisher))
+        Ok(surface.handed_over(publisher.cloned()))
     }
 
     /// Copy a decoded plane's rows into one plane of this surface.
@@ -1235,7 +1253,7 @@ impl Drop for SurfacePort {
 
 /// Where minted surfaces go when another process has to present them.
 ///
-/// The embedder's to install, because the crate knows how to make a surface reachable and not
+/// The embedder's to give ([`Callbacks`](crate::embedder::Callbacks)), because the crate knows how to make a surface reachable and not
 /// who should reach it: on limina the answer is a supervisor's Mach receiver, found by a name
 /// the crate has no business knowing. Without one, surfaces are minted global, which leaves any
 /// process on the machine able to read them by guessing ids -- tolerable for a harness, not for
@@ -1254,20 +1272,6 @@ pub trait Publisher: Send + Sync {
     fn also_global(&self) -> bool {
         false
     }
-}
-
-static PUBLISHER: RwLock<Option<Arc<dyn Publisher>>> = RwLock::new(None);
-
-/// Install the publisher every surface minted from now on is handed to, or take it out.
-///
-/// Surfaces already minted keep the publisher they were minted under, so each one is released
-/// to whoever it was published to.
-pub fn set_publisher(publisher: Option<Arc<dyn Publisher>>) {
-    *PUBLISHER.write().unwrap_or_else(|e| e.into_inner()) = publisher;
-}
-
-fn publisher() -> Option<Arc<dyn Publisher>> {
-    PUBLISHER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// A published surface, as the registry holds it: the address it can be reached at while it is
@@ -1449,7 +1453,7 @@ mod tests {
     #[test]
     fn a_planar_surface_carries_every_plane_where_it_was_told_to() {
         let surface =
-            Surface::planar(64, 64, PlanarFormat::BiPlanar420).expect("the system minted");
+            Surface::planar(64, 64, PlanarFormat::BiPlanar420, None).expect("the system minted");
         assert_eq!(surface.plane_count(), 2);
 
         let (luma, luma_pitch) = surface.plane(0).expect("a luma plane");
@@ -1476,7 +1480,7 @@ mod tests {
     #[test]
     fn a_picture_copied_into_a_plane_lands_at_the_plane_pitch() {
         let (w, h) = (65u32, 8u32);
-        let surface = Surface::planar(w, h, PlanarFormat::BiPlanar420).expect("minted");
+        let surface = Surface::planar(w, h, PlanarFormat::BiPlanar420, None).expect("minted");
         let (shape, pitch) = surface.plane(0).expect("a luma plane");
 
         // The decoder's stride is its own and is not either of the others.
@@ -1506,7 +1510,7 @@ mod tests {
     /// A source shorter than the rows it claims is refused rather than read past.
     #[test]
     fn a_plane_write_refuses_a_source_that_is_not_all_there() {
-        let surface = Surface::planar(64, 8, PlanarFormat::BiPlanar420).expect("minted");
+        let surface = Surface::planar(64, 8, PlanarFormat::BiPlanar420, None).expect("minted");
         let short = vec![0u8; 64 * 7];
         assert!(!surface.write_plane(0, &short, 64, 8, 64), "eight rows are not in seven");
         // Exactly the rows it claims, with no final stride's worth of padding, is enough: a
@@ -1525,7 +1529,7 @@ mod tests {
     fn a_planar_surface_is_laid_out_as_this_side_dictated() {
         let mut wider_than_tight = 0;
         for (w, h) in [(64u32, 64u32), (65, 33), (352, 240), (1280, 720), (1920, 1080)] {
-            let surface = Surface::planar(w, h, PlanarFormat::BiPlanar420).expect("minted");
+            let surface = Surface::planar(w, h, PlanarFormat::BiPlanar420, None).expect("minted");
             let shapes = PlanarFormat::BiPlanar420.planes(w, h).expect("a device to align to");
             let mut offset = 0;
             for (i, shape) in shapes.iter().enumerate() {
@@ -1552,7 +1556,8 @@ mod tests {
     /// captured frame has back in.
     #[test]
     fn a_surface_reads_back_what_was_written_into_it() {
-        let surface = Surface::scanout(64, 8, PixelFormat::Bgra, 256).expect("the system minted");
+        let surface =
+            Surface::scanout(64, 8, PixelFormat::Bgra, 256, None).expect("the system minted");
         let extent = surface.alloc_size() as usize;
         let src: Vec<u8> = (0..extent).map(|i| (i % 251) as u8).collect();
         assert_eq!(surface.write_from(&src), extent, "all of it lands");
@@ -1580,7 +1585,7 @@ mod tests {
         assert_eq!((planes[0].width, planes[0].height, planes[0].bytes_per_element), (65, 33, 1));
         assert_eq!((planes[1].width, planes[1].height, planes[1].bytes_per_element), (33, 17, 2));
         let surface =
-            Surface::planar(65, 33, PlanarFormat::BiPlanar420).expect("the system minted");
+            Surface::planar(65, 33, PlanarFormat::BiPlanar420, None).expect("the system minted");
         let (chroma, _) = surface.plane(1).expect("a chroma plane");
         assert_eq!((chroma.width, chroma.height), (33, 17));
     }
@@ -1589,11 +1594,11 @@ mod tests {
     #[test]
     fn a_planar_surface_with_no_pixels_is_refused_by_name() {
         assert_eq!(
-            Surface::planar(0, 64, PlanarFormat::BiPlanar420).expect_err("refused"),
+            Surface::planar(0, 64, PlanarFormat::BiPlanar420, None).expect_err("refused"),
             SurfaceError::ZeroExtent
         );
         assert_eq!(
-            Surface::planar(64, 0, PlanarFormat::BiPlanar420).expect_err("refused"),
+            Surface::planar(64, 0, PlanarFormat::BiPlanar420, None).expect_err("refused"),
             SurfaceError::ZeroExtent
         );
     }
@@ -1638,7 +1643,7 @@ mod tests {
     #[test]
     fn a_surface_is_reachable_by_id_only_while_it_is_alive() {
         let _mint = MINT.lock().expect("the mint lock is never poisoned");
-        let surface = Surface::scanout(64, 32, PixelFormat::Bgra, 64 * 4).expect("minted");
+        let surface = Surface::scanout(64, 32, PixelFormat::Bgra, 64 * 4, None).expect("minted");
         let id = surface.id();
         assert!(id.0 != 0, "a global surface has an id");
         assert!(looks_up(id), "another process can reach it while we hold it");
@@ -1733,31 +1738,16 @@ mod tests {
         }
     }
 
-    /// Installed for the length of one test, and taken out again however the test ends.
-    struct Installed;
-
-    impl Installed {
-        fn new(recorder: &std::sync::Arc<Recorder>) -> Installed {
-            set_publisher(Some(recorder.clone()));
-            Installed
-        }
-    }
-
-    impl Drop for Installed {
-        fn drop(&mut self) {
-            set_publisher(None);
-        }
-    }
-
     /// With somewhere to hand them, surfaces are not global: another process cannot find the
     /// guest's screen by guessing ids, and the one it is meant for gets a right to it instead.
     #[test]
     fn a_published_surface_is_handed_over_not_exposed() {
         let _mint = MINT.lock().expect("the mint lock is never poisoned");
-        let recorder = std::sync::Arc::new(Recorder::default());
-        let _installed = Installed::new(&recorder);
+        let recorder = Arc::new(Recorder::default());
+        let publisher: Arc<dyn Publisher> = recorder.clone();
 
-        let surface = Surface::scanout(64, 32, PixelFormat::Bgra, 64 * 4).expect("minted");
+        let surface =
+            Surface::scanout(64, 32, PixelFormat::Bgra, 64 * 4, Some(&publisher)).expect("minted");
         let id = surface.id();
         let it = recorder.watch(id);
         assert!(!a_stranger_finds(id), "no stranger can reach it by id");
@@ -1777,10 +1767,11 @@ mod tests {
     #[test]
     fn a_published_planar_surface_is_handed_over_not_exposed() {
         let _mint = MINT.lock().expect("the mint lock is never poisoned");
-        let recorder = std::sync::Arc::new(Recorder::default());
-        let _installed = Installed::new(&recorder);
+        let recorder = Arc::new(Recorder::default());
+        let publisher: Arc<dyn Publisher> = recorder.clone();
 
-        let surface = Surface::planar(64, 32, PlanarFormat::BiPlanar420).expect("minted");
+        let surface =
+            Surface::planar(64, 32, PlanarFormat::BiPlanar420, Some(&publisher)).expect("minted");
         let id = surface.id();
         let it = recorder.watch(id);
         assert!(!a_stranger_finds(id), "no stranger can reach it by id");
@@ -1792,10 +1783,11 @@ mod tests {
     #[test]
     fn a_publisher_can_ask_for_global_surfaces_as_well() {
         let _mint = MINT.lock().expect("the mint lock is never poisoned");
-        let recorder = std::sync::Arc::new(Recorder { also_global: true, ..Default::default() });
-        let _installed = Installed::new(&recorder);
+        let recorder = Arc::new(Recorder { also_global: true, ..Default::default() });
+        let publisher: Arc<dyn Publisher> = recorder.clone();
 
-        let surface = Surface::scanout(64, 32, PixelFormat::Bgra, 64 * 4).expect("minted");
+        let surface =
+            Surface::scanout(64, 32, PixelFormat::Bgra, 64 * 4, Some(&publisher)).expect("minted");
         let id = surface.id();
         let it = recorder.watch(id);
         assert!(a_stranger_finds(id), "global for the oracle");
@@ -1819,7 +1811,8 @@ mod tests {
         const PITCH: u32 = 1968 * 4 + 256;
 
         let _mint = MINT.lock().expect("the mint lock is never poisoned");
-        let surface = Surface::scanout(WIDTH, HEIGHT, PixelFormat::Bgra, PITCH).expect("minted");
+        let surface =
+            Surface::scanout(WIDTH, HEIGHT, PixelFormat::Bgra, PITCH, None).expect("minted");
         assert_eq!(surface.bytes_per_row(), PITCH, "the rows are where the importer will look");
         assert!(
             surface.alloc_size() >= u64::from(PITCH) * u64::from(HEIGHT),
@@ -1838,7 +1831,7 @@ mod tests {
         const HEIGHT: u32 = 4;
 
         let _mint = MINT.lock().expect("the mint lock is never poisoned");
-        let surface = Surface::scanout(64, HEIGHT, PixelFormat::Bgra, PITCH).expect("minted");
+        let surface = Surface::scanout(64, HEIGHT, PixelFormat::Bgra, PITCH, None).expect("minted");
 
         // SAFETY: the surface is alive and this is its own storage, sized by `alloc_size`; the
         // slice is dropped before anything else touches the surface.
@@ -1870,7 +1863,8 @@ mod tests {
     #[test]
     fn a_surface_that_cannot_exist_is_refused_by_name() {
         for format in [PixelFormat::Bgra, PixelFormat::Rgba] {
-            let refused = |w, h, pitch| Surface::scanout(w, h, format, pitch).expect_err("refused");
+            let refused =
+                |w, h, pitch| Surface::scanout(w, h, format, pitch, None).expect_err("refused");
             assert_eq!(refused(0, 32, 256), SurfaceError::ZeroExtent);
             assert_eq!(refused(64, 0, 256), SurfaceError::ZeroExtent);
             assert_eq!(refused(64, 32, 0), SurfaceError::NoPitch);
@@ -1878,7 +1872,7 @@ mod tests {
             // And each is a format the system actually has: a variant IOSurface would refuse
             // would fail here and nowhere else, because every other test names only one of them.
             let _guard = MINT.lock().expect("the mint lock");
-            Surface::scanout(64, 32, format, 256).expect("the system minted it");
+            Surface::scanout(64, 32, format, 256, None).expect("the system minted it");
         }
     }
 }
@@ -1899,7 +1893,7 @@ mod plain_tests {
             let wide = format.linear_pitch(1280).expect("a device");
             assert!(wide >= 1280 * 4 && wide.is_multiple_of(pitch), "{wide}");
 
-            let surface = Surface::plain(48, 48, format).expect("minted");
+            let surface = Surface::plain(48, 48, format, None).expect("minted");
             assert_eq!(surface.bytes_per_row(), format.linear_pitch(48).expect("a device"));
             assert!(surface.alloc_size() >= u64::from(surface.bytes_per_row()) * 48);
         }
@@ -1909,8 +1903,8 @@ mod plain_tests {
     /// shows: every plane must arrive, and the plane it arrives in must be the plane it left.
     #[test]
     fn a_plane_is_copied_into_the_same_plane_of_another_surface() {
-        let from = Surface::planar(64, 32, PlanarFormat::BiPlanar420).expect("minted");
-        let into = Surface::planar(64, 32, PlanarFormat::BiPlanar420).expect("minted");
+        let from = Surface::planar(64, 32, PlanarFormat::BiPlanar420, None).expect("minted");
+        let into = Surface::planar(64, 32, PlanarFormat::BiPlanar420, None).expect("minted");
         for plane in 0..from.plane_count() {
             // A different byte per plane: a copy that crossed the planes would come back with
             // the values swapped, and identical fills could not tell that apart.

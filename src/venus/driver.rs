@@ -10604,8 +10604,14 @@ impl Driver {
             return Err(NoSurface::Layout);
         }
 
-        let surface = Surface::scanout(facts.width, facts.height, format, pitch)
-            .map_err(|_| NoSurface::Layout)?;
+        let surface = Surface::scanout(
+            facts.width,
+            facts.height,
+            format,
+            pitch,
+            self.account.callbacks().publisher.as_ref(),
+        )
+        .map_err(|_| NoSurface::Layout)?;
         // IOSurface may lay the rows out its own way. The allocation is about to be a
         // host-pointer import of these pages, so a pitch that is not the driver's is a surface
         // whose every row is at the wrong offset.
@@ -20831,7 +20837,8 @@ mod tests {
             String::new(),
         ));
 
-        let surface = Surface::scanout(64, 8, PixelFormat::Bgra, 256).expect("the system minted");
+        let surface =
+            Surface::scanout(64, 8, PixelFormat::Bgra, 256, None).expect("the system minted");
         let extent = surface.alloc_size();
         d.plant_scanout_allocation(ObjectId(66), surface);
         assert_eq!(budget.live(), extent, "minted, and charged to the context that minted it");
@@ -20933,7 +20940,8 @@ mod tests {
             &[VkMemoryPropertyFlags(HOST_VISIBLE_BIT | HOST_COHERENT_BIT | HOST_CACHED_BIT)],
         );
 
-        let surface = Surface::scanout(64, 8, PixelFormat::Bgra, 256).expect("the system minted");
+        let surface =
+            Surface::scanout(64, 8, PixelFormat::Bgra, 256, None).expect("the system minted");
         let extent = surface.alloc_size() as usize;
         d.plant_scanout_allocation(ObjectId(66), surface);
         d.plant_allocation(ObjectId(70), 4096);
@@ -21034,7 +21042,8 @@ mod tests {
     fn every_allocation_the_host_can_address_owns_the_bytes_it_lends() {
         let mut d = Driver::new(Account::for_test(None));
 
-        let surface = Surface::scanout(64, 8, PixelFormat::Bgra, 256).expect("the system minted");
+        let surface =
+            Surface::scanout(64, 8, PixelFormat::Bgra, 256, None).expect("the system minted");
         let addr = surface.host_addr();
         let extent = surface.alloc_size();
         d.plant_scanout_allocation(ObjectId(66), surface);
@@ -23612,7 +23621,7 @@ mod tests {
 
         // What the system will hand back for this geometry, minted here so the assertion is
         // against the real rounding rather than a number this test made up.
-        let extent = Surface::scanout(W, H, PixelFormat::Bgra, PITCH as u32)
+        let extent = Surface::scanout(W, H, PixelFormat::Bgra, PITCH as u32, None)
             .expect("the system minted")
             .alloc_size();
         assert!(extent > ASKED, "the premise: IOSurface rounds up, so the two numbers differ");
@@ -23874,7 +23883,8 @@ mod tests {
         // storage travels, never a name in this context's table -- which is what lets a
         // compositor in another context import the blob after the exporter is gone.
         const SCAN: ObjectId = ObjectId(15);
-        let surface = Surface::scanout(64, 8, PixelFormat::Bgra, 256).expect("the system minted");
+        let surface =
+            Surface::scanout(64, 8, PixelFormat::Bgra, 256, None).expect("the system minted");
         let (scan_addr, scan_extent) = (surface.host_addr(), surface.alloc_size());
         driver.plant_scanout_allocation(SCAN, surface);
         let (scan, scan_share) =
@@ -25587,7 +25597,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_share_a_venus_context_reads_through_marks_its_surface_lent() {
-        let surface = Surface::scanout(64, 8, crate::surface::PixelFormat::Bgra, 256)
+        let surface = Surface::scanout(64, 8, crate::surface::PixelFormat::Bgra, 256, None)
             .expect("the system minted a surface");
         let account = Account::for_test(None);
         let storage = Storage::minted_for_test(surface, &account);

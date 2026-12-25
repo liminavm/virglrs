@@ -29,6 +29,7 @@ use crate::abi::{
     ImportBlobArgs, LogCallback, ResourceCreateArgs, ResourceInfo, ResourceInfoExt, VmmPtr,
 };
 use crate::config::{CapsetId, Config, HostGl};
+use crate::embedder::Embedder;
 use crate::fence;
 use crate::ids::{BlobId, ClientFenceId, ContextId, FenceId, ResourceHandle, RingId, RingIdx};
 use crate::renderer::{self, BlobMem, FdType, ImportDesc, Renderer};
@@ -478,7 +479,9 @@ pub extern "C" fn virgl_renderer_init(
         if contexts.is_some() { "minted by the VMM" } else { "of our own" },
         if forced { ", video by VIRGLRS_VIDEO" } else { "" },
     );
-    match Renderer::new(Box::new(VmmFences(Arc::clone(&shared))), config, contexts) {
+    let fences = Box::new(VmmFences(Arc::clone(&shared)));
+    let embedder = Embedder { contexts, ..Embedder::new(fences) };
+    match Renderer::new(embedder, config) {
         Ok(renderer) => {
             shared.debug.set(renderer.debug()).expect("a sink is initialised once");
             *g = Some(Client { renderer, init: InitArgs::new(cookie, flags, cb) });

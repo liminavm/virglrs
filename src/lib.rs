@@ -68,6 +68,7 @@ pub mod decode;
 #[allow(unsafe_code)]
 pub mod dmabuf;
 pub mod drm;
+pub mod embedder;
 pub mod fence;
 #[allow(unsafe_code)]
 pub mod ffi;

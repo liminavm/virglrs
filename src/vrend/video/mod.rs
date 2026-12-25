@@ -55,27 +55,13 @@ use crate::threads::Threads;
 /// Told about the host decoder's work, for an embedder that wants to know when the guest is
 /// decoding video at all -- limina keeps the host display awake while a guest plays one.
 ///
-/// Installed by the embedder, like [`crate::metal::set_publisher`] and for the same reason: who
-/// wants to know is the embedder's business, and the crate only knows when a frame went through.
+/// The embedder's to give ([`Callbacks`](crate::embedder::Callbacks)): who wants to know is its
+/// business, and the crate only knows when a frame went through.
 pub trait DecodeObserver: Send + Sync {
     /// The host decoder was handed one unit and is done with it, whatever came of it. A refused
     /// or failed unit still counts: the guest is decoding either way. Called on the codec's
     /// decode thread, once per unit, so it must be cheap and must not block.
     fn decoded(&self);
-}
-
-static DECODE_OBSERVER: std::sync::RwLock<Option<Arc<dyn DecodeObserver>>> =
-    std::sync::RwLock::new(None);
-
-/// Install the observer that codecs report their decodes to, or take it out.
-///
-/// A codec takes it when its decode thread starts, at the first decode, and keeps it.
-pub fn set_decode_observer(observer: Option<Arc<dyn DecodeObserver>>) {
-    *DECODE_OBSERVER.write().unwrap_or_else(|e| e.into_inner()) = observer;
-}
-
-fn decode_observer() -> Option<Arc<dyn DecodeObserver>> {
-    DECODE_OBSERVER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// `enum pipe_video_profile`, as virglrenderer numbers it.
@@ -1152,13 +1138,18 @@ impl Decoder {
     ///
     /// Before anything is told a picture is coming: a target waiting on a decode that was never
     /// sent would be waited for, and never land.
-    fn start(&mut self, unsettled: &pending::Unsettled, threads: &Threads) -> std::io::Result<()> {
+    fn start(
+        &mut self,
+        unsettled: &pending::Unsettled,
+        threads: &Threads,
+        observer: Option<&Arc<dyn DecodeObserver>>,
+    ) -> std::io::Result<()> {
         if self.worker.is_some() {
             return Ok(());
         }
         let (jobs, queue) = std::sync::mpsc::sync_channel(QUEUE_DEPTH);
         let times = unsettled.clone();
-        let observer = decode_observer();
+        let observer = observer.cloned();
         let thread = threads.start("virglrs-decode".into(), move || {
             decode_thread::<backend::Host>(queue, &times, observer.as_deref())
         })?;
@@ -1510,6 +1501,8 @@ struct HostDecoder<'a> {
     unsettled: &'a pending::Unsettled,
     /// Where its decode thread comes from.
     threads: &'a Threads,
+    /// Who that thread tells of its decodes.
+    observer: Option<&'a Arc<dyn DecodeObserver>>,
 }
 
 impl Submit for HostDecoder<'_> {
@@ -1531,7 +1524,7 @@ impl Submit for HostDecoder<'_> {
             }
             None => None,
         };
-        if let Err(why) = self.decoder.start(self.unsettled, self.threads) {
+        if let Err(why) = self.decoder.start(self.unsettled, self.threads, self.observer) {
             eprintln!("[virglrs] video codec {handle}: {why}");
             return Err(Refusal::HostRefusedFrame);
         }
@@ -1750,9 +1743,17 @@ impl Codec {
     /// The host's decoder for this codec's frames.
     fn host<'a>(&'a mut self, around: Around<'a>) -> HostDecoder<'a> {
         let Around { gl, unsettled, buffers, importer, budget } = around;
-        let threads = budget.threads();
         let codec = self.kind.name();
-        HostDecoder { gl, buffers, importer, decoder: &mut self.decoder, codec, unsettled, threads }
+        HostDecoder {
+            gl,
+            buffers,
+            importer,
+            decoder: &mut self.decoder,
+            codec,
+            unsettled,
+            threads: budget.threads(),
+            observer: budget.callbacks().decode_observer.as_ref(),
+        }
     }
 
     /// DECODE_BITSTREAM for AV1. See [`Av1::advance`].
@@ -1776,6 +1777,7 @@ impl Codec {
             codec: "AV1",
             unsettled: env.unsettled,
             threads: env.budget.threads(),
+            observer: env.budget.callbacks().decode_observer.as_ref(),
         };
         let next = av1.advance(&mut host, handle, descriptor, (*width, *height), env.budget)?;
         let (accumulated, shape) = frame.open_on(target)?;
@@ -1805,6 +1807,7 @@ impl Codec {
             codec: "AV1",
             unsettled,
             threads: budget.threads(),
+            observer: budget.callbacks().decode_observer.as_ref(),
         };
         av1.end(&mut host, handle, shape, tiles, buffer, budget)
     }
@@ -2804,7 +2807,7 @@ mod tests {
         assert!(landings.iter().all(|l| l.is_landed()), "and every unit still landed");
     }
 
-    /// With no observer installed the thread runs as before.
+    /// With no observer the thread runs as before.
     #[test]
     fn the_decode_thread_runs_without_an_observer() {
         let (jobs, queue) = std::sync::mpsc::sync_channel(QUEUE_DEPTH);
@@ -2867,9 +2870,11 @@ mod tests {
     fn a_codec_there_is_no_thread_for_has_nothing_in_flight() {
         let mut decoder = Decoder::default();
         let none = Threads::for_test(0);
-        decoder.start(&pending::Unsettled::default(), &none).expect_err("no thread");
+        decoder.start(&pending::Unsettled::default(), &none, None).expect_err("no thread");
         assert!(decoder.worker.is_none() && decoder.in_flight().is_none());
-        decoder.start(&pending::Unsettled::default(), &Threads::for_test(1)).expect("a thread");
+        decoder
+            .start(&pending::Unsettled::default(), &Threads::for_test(1), None)
+            .expect("a thread");
         assert!(decoder.worker.is_some());
     }
 
@@ -3183,7 +3188,7 @@ mod tests {
         let surfaces: Vec<Arc<Surface>> = extents
             .iter()
             .map(|&(w, h)| {
-                Arc::new(Surface::plain(w, h, SurfaceFormat::R8).expect("a plane surface"))
+                Arc::new(Surface::plain(w, h, SurfaceFormat::R8, None).expect("a plane surface"))
             })
             .collect();
         let planes = surfaces
