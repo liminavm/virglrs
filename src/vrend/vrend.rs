@@ -710,6 +710,11 @@ impl Vrend {
             .collect()
     }
 
+    /// Whether a fault has ended `ctx`.
+    pub fn poisoned(&self, ctx: ClassicCtx) -> bool {
+        self.contexts.get(&ctx.id()).is_some_and(|c| c.poisoned())
+    }
+
     /// Begin rebuilding a classic context.
     pub fn replay_begin(&mut self, ctx: ClassicCtx) -> Result<(), ReplayRefused> {
         self.contexts.get_mut(&ctx.id()).ok_or(ReplayRefused::NoContext)?.replay_begin();

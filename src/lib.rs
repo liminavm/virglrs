@@ -81,6 +81,7 @@ pub mod ids;
 #[allow(unsafe_code)]
 pub mod metal;
 pub mod renderer;
+pub mod snapshot;
 pub mod stats;
 pub mod surface;
 pub mod threads;

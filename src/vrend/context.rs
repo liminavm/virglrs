@@ -2262,6 +2262,11 @@ impl Context {
         self.described.remove(&blob_id)
     }
 
+    /// Whether a fault has ended this context.
+    pub fn poisoned(&self) -> bool {
+        self.fault.is_some()
+    }
+
     /// Refuse everything from here on, and say so under the marker every refusal shares.
     ///
     /// The prefix is load-bearing: vrend and venus each poison in their own words, and a harness

@@ -100,6 +100,9 @@ pub enum Error {
     /// A restore was handed a journal its renderer would not read, or fed one to a context that
     /// is not being rebuilt, for the reason given.
     JournalRefused(&'static str),
+    /// A restore was handed a part of a snapshot this renderer has no meaning for, or none for
+    /// this kind of context.
+    UnknownPart(crate::snapshot::PartName),
     /// The host memory budget refused memory a context asked the host to mint.
     OverBudget(crate::budget::Refused),
     /// A native context refused what the guest asked of it, for the reason given.
@@ -197,6 +200,10 @@ impl std::fmt::Display for Error {
             Error::MalformedContent(m) => return write!(f, "the contents were refused: {m}"),
             Error::MalformedSync(m) => return write!(f, "the sync state was refused: {m}"),
             Error::JournalRefused(why) => return write!(f, "the journal was refused: {why}"),
+            Error::UnknownPart(name) => {
+                let crate::snapshot::PartName { tag, key } = name;
+                return write!(f, "part {tag}:{key} of the snapshot means nothing to this context");
+            }
             Error::Native(r) => return write!(f, "the native context refused: {r}"),
         };
         f.write_str(s)
@@ -1766,7 +1773,7 @@ impl Renderer {
     }
 
     /// Feed one replay journal entry to a context's default stream.
-    pub fn venus_replay_cmd(&mut self, ctx: ContextId, buf: &[u8]) -> Result<(), Error> {
+    pub(crate) fn venus_replay_cmd(&mut self, ctx: ContextId, buf: &[u8]) -> Result<(), Error> {
         // A journal entry never suspends: `Context::submit_ring` and the replay path refuse a
         // wait outright, because there is no thread on the other side of one during a replay.
         let ctx = self.venus_ctx(ctx)?;
@@ -1778,7 +1785,7 @@ impl Renderer {
     }
 
     /// Feed one replay journal entry to a named ring's stream.
-    pub fn venus_replay_ring_cmd(
+    pub(crate) fn venus_replay_ring_cmd(
         &mut self,
         ctx: ContextId,
         ring: RingId,
@@ -1839,7 +1846,7 @@ impl Renderer {
     /// keeps it. `None` for a context that is not here or has nothing retained, which is
     /// deliberately not an empty blob: a VMM that stored zero bytes and restored them later would
     /// have rebuilt nothing and been told it succeeded.
-    pub fn journal_export(&mut self, ctx: ContextId) -> Option<Vec<u8>> {
+    pub(crate) fn journal_export(&mut self, ctx: ContextId) -> Option<Vec<u8>> {
         match self.bound(ctx).ok()? {
             Bound::Classic(c) => {
                 let table = self.resources.read().expect("the resource lock is never poisoned");
@@ -1853,7 +1860,7 @@ impl Renderer {
 
     /// Hand a context the journal it will be rebuilt from, in the format of the renderer that
     /// keeps it. `Ok` is how many entries it read.
-    pub fn journal_restore(&mut self, ctx: ContextId, bytes: &[u8]) -> Result<usize, Error> {
+    pub(crate) fn journal_restore(&mut self, ctx: ContextId, bytes: &[u8]) -> Result<usize, Error> {
         let (which, restored) = match self.bound(ctx)? {
             Bound::Classic(c) => (
                 "vrend",
@@ -1878,8 +1885,21 @@ impl Renderer {
         })
     }
 
+    /// Whether the guest's own stream has poisoned `ctx`.
+    pub(crate) fn context_poisoned(&self, ctx: ContextId) -> bool {
+        match self.bound(ctx) {
+            Ok(Bound::Classic(c)) => self.vrend.as_ref().is_some_and(|v| v.poisoned(c)),
+            Ok(Bound::Venus(c)) => self
+                .venus
+                .as_ref()
+                .and_then(|v| v.with_context(c, |ctx| ctx.fatal()))
+                .unwrap_or(false),
+            Ok(Bound::Native(_) | Bound::Unserved) | Err(_) => false,
+        }
+    }
+
     /// Begin rebuilding a context from its journal.
-    pub fn replay_begin(&mut self, ctx: ContextId) -> Result<(), Error> {
+    pub(crate) fn replay_begin(&mut self, ctx: ContextId) -> Result<(), Error> {
         match self.bound(ctx)? {
             Bound::Classic(c) => self
                 .vrend
@@ -1912,7 +1932,7 @@ impl Renderer {
     /// the journal's commands the rebuild lost, each named in the log: the ones it fed and could
     /// not use, plus the ones it was handed and never fed. Zero is a whole restore, on either
     /// leg; anything else is a context that is not the one the journal recorded.
-    pub fn replay_end(&mut self, ctx: ContextId) -> Result<u64, Error> {
+    pub(crate) fn replay_end(&mut self, ctx: ContextId) -> Result<u64, Error> {
         match self.bound(ctx)? {
             Bound::Classic(c) => self
                 .vrend
@@ -1934,7 +1954,10 @@ impl Renderer {
     /// the C's `ctx->res_hash` -- and attachment lives here rather than in vrend, so the loop does
     /// too. What it costs is a full readback of every level of every attached resource; that is
     /// the price of the textures whose only copy is on the host, and a snapshot is not a hot path.
-    pub fn vrend_content_export(&mut self, ctx: ContextId) -> Option<(Vec<u8>, content::Account)> {
+    pub(crate) fn vrend_content_export(
+        &mut self,
+        ctx: ContextId,
+    ) -> Option<(Vec<u8>, content::Account)> {
         let classic = self.classic_ctx(ctx).ok()?;
         let handles: Vec<ResourceHandle> = self
             .resources
@@ -2053,7 +2076,7 @@ impl Renderer {
     /// An entry naming a resource this context cannot reach is `dropped`, not an error: the
     /// journal is allowed to lose a create whose resource died around the snapshot, and this is
     /// that loss seen from the other side. What is an error is a blob that is not one.
-    pub fn vrend_content_restore(
+    pub(crate) fn vrend_content_restore(
         &mut self,
         ctx: ContextId,
         blob: &[u8],
@@ -2164,7 +2187,7 @@ impl Renderer {
     ///
     /// An empty census and a census that could not be taken are different answers, and the VMM
     /// decides whether to snapshot on the difference -- so the failure says which it was.
-    pub fn venus_memory_census(&self, ctx_id: ContextId) -> Result<Vec<Allocation>, Error> {
+    pub(crate) fn venus_memory_census(&self, ctx_id: ContextId) -> Result<Vec<Allocation>, Error> {
         self.venus_context(ctx_id, |ctx| ctx.driver().memory_census())
     }
 
@@ -2770,7 +2793,7 @@ impl Renderer {
     ///
     /// Named by the same [`ObjectId`] the census reported it under, and not by a bare integer:
     /// the two are one value, and the shim is where it is spelled as a number.
-    pub fn venus_memory_read(
+    pub(crate) fn venus_memory_read(
         &self,
         ctx_id: ContextId,
         mem: ObjectId,
@@ -2784,7 +2807,7 @@ impl Renderer {
     /// The restore half of [`Self::venus_memory_read`], and the only writer of an allocation's
     /// bytes that is not the guest. What it puts back is what that read handed out, so the two
     /// reach the memory by the same routes and neither knows a route the other does not.
-    pub fn venus_memory_write(
+    pub(crate) fn venus_memory_write(
         &self,
         ctx_id: ContextId,
         mem: ObjectId,
@@ -2797,13 +2820,13 @@ impl Renderer {
     ///
     /// Cannot fail beyond "no such context": everything it reads is a poll or a record this
     /// renderer already keeps, so a suspend is never refused on account of the GPU being busy.
-    pub fn venus_sync_export(&self, ctx_id: ContextId) -> Result<Vec<u8>, Error> {
+    pub(crate) fn venus_sync_export(&self, ctx_id: ContextId) -> Result<Vec<u8>, Error> {
         self.venus_context(ctx_id, venus::context::Context::sync_export)
     }
 
     /// Put a captured sync state back, after the context's journal has replayed and before its
     /// rings start.
-    pub fn venus_sync_restore(
+    pub(crate) fn venus_sync_restore(
         &self,
         ctx_id: ContextId,
         blob: &[u8],
@@ -4552,6 +4575,109 @@ mod tests {
                 },
             ]
         }
+    }
+
+    /// The parts of a snapshot, kept as a VMM keeps them: by name, understood by nobody.
+    #[derive(Default)]
+    struct Parts(Vec<(crate::snapshot::PartName, Vec<u8>)>);
+
+    impl crate::snapshot::PartSink for Parts {
+        fn part(&mut self, name: crate::snapshot::PartName, bytes: Vec<u8>) {
+            self.0.push((name, bytes));
+        }
+        fn part_filled_by(
+            &mut self,
+            name: crate::snapshot::PartName,
+            len: usize,
+            fill: &mut dyn FnMut(&mut [u8]) -> bool,
+        ) {
+            let mut bytes = vec![0; len];
+            if fill(&mut bytes) {
+                self.0.push((name, bytes));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Parts {
+        fn parts(&self) -> Vec<crate::snapshot::Part<'_>> {
+            self.0
+                .iter()
+                .map(|(name, bytes)| crate::snapshot::Part { name: *name, bytes })
+                .collect()
+        }
+    }
+
+    /// A classic context comes back from its parts with its objects and what its resources held,
+    /// and the caller never says which kind of context it is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_context_comes_back_from_its_parts() {
+        const PITCH: usize = 256;
+        const H: u32 = 8;
+        let _display = crate::vrend::one_display_at_a_time();
+        let (ctx, window) = (Rebuild::ctx(), Rebuild::res(Rebuild::WINDOW));
+        let mut live = Rebuild::new(&[Rebuild::WINDOW]);
+        live.submit(&Rebuild::over_the_window());
+        let pattern: Vec<u8> = (0..PITCH * H as usize).map(|i| (i % 251) as u8).collect();
+        live.r.resource_write_surface(window, &pattern, PITCH, H).expect("the surface takes it");
+        let mut parts = Parts::default();
+        let took = live.r.context_snapshot(ctx, &mut parts).expect("a classic context");
+        assert_eq!((took.parts, took.unread, took.poisoned), (2, 0, false));
+        let row = &pattern[..PITCH];
+        assert!(
+            parts.0.iter().any(|(_, bytes)| bytes.windows(PITCH).any(|w| w == row)),
+            "what the surface held is among them"
+        );
+        drop(live);
+
+        let mut to = Rebuild::new(&[Rebuild::WINDOW]).r;
+        to.context_restore_begin(ctx, &parts.parts()).expect("the parts are this context's");
+        let end = to.context_restore_end(ctx, &parts.parts()).expect("rebuilt");
+        assert_eq!((end.commands_lost, end.contents_lost), (0, 0));
+        let held = to.context_restore_contents(ctx, &parts.parts()).expect("the contents read");
+        assert_eq!((held.contents, held.contents_lost), (1, 0));
+        let mut again = Parts::default();
+        to.context_snapshot(ctx, &mut again).expect("a classic context");
+        assert_eq!(again.0, parts.0, "the rebuilt context gives the same parts");
+
+        let stranger = crate::snapshot::PartName { tag: 99, key: 0 };
+        parts.0.push((stranger, Vec::new()));
+        let mut to = Rebuild::new(&[Rebuild::WINDOW]).r;
+        assert_eq!(
+            to.context_restore_begin(ctx, &parts.parts()),
+            Err(Error::UnknownPart(stranger)),
+            "a part nobody reads is a loss, not a detail"
+        );
+    }
+
+    /// A context the guest's stream poisoned is taken like any other, and said to be poisoned.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_poisoned_context_is_taken_and_named() {
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut live = Rebuild::new(&[]);
+        let bad: Vec<u8> = [0xffff_ffffu32; 4].iter().flat_map(|d| d.to_le_bytes()).collect();
+        assert!(!matches!(live.r.submit_cmd(Rebuild::ctx(), &bad), Ok(Submitted::Done)));
+        let mut parts = Parts::default();
+        let took = live.r.context_snapshot(Rebuild::ctx(), &mut parts).expect("still taken");
+        assert!(took.poisoned);
+        assert!(took.parts > 0);
+    }
+
+    /// "Nothing to save" and "cannot be saved" are different answers.
+    #[test]
+    fn a_context_with_nothing_is_not_one_that_cannot_be_taken() {
+        use crate::snapshot::{Captured, NotSnapshottable};
+        let mut r = Renderer::new(Box::new(NoSink), Config::default(), None).expect("bare");
+        let id = |n| ContextId::new(n).unwrap();
+        r.context_create(id(1), CapsetId::from_raw(9), "stranger".into()).expect("a context");
+        r.context_create(id(2), CapsetId::Drm, "native".into()).expect("a context");
+        let mut parts = Parts::default();
+        assert_eq!(r.context_snapshot(id(1), &mut parts), Ok(Captured::default()));
+        assert_eq!(r.context_snapshot(id(2), &mut parts), Err(NotSnapshottable::Native));
+        assert_eq!(r.context_snapshot(id(3), &mut parts), Err(NotSnapshottable::NoContext));
+        assert!(parts.0.is_empty());
     }
 
     /// Mesa drops its reference to an index buffer right after the draw, and sends the next

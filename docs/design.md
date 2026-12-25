@@ -41,9 +41,10 @@ limina's libkrun fork compiles this crate in and calls its Rust API; no libkrun 
 the rest of the contract in its signatures: the id newtypes, `Config`, `FenceSink`, the blob
 and classic resource descriptions, and venus's `Submitted`, `Wait` and `Answered`, which carry a
 batch that suspended on a driver wait back to the VMM and its answer back in. The IOSurface
-handover is `metal::republish`, the snapshot family is the `Renderer`'s `journal_*` and
-`replay_*` methods, which the virtio-gpu restore in `devices/src/virtio/gpu/virtio_gpu.rs`
-drives.
+handover is `metal::republish`. A snapshot is `Renderer::context_snapshot`, one call per context:
+it hands the VMM the context's state as named parts, which the VMM stores without knowing what
+they are, and the `context_restore_*` steps, with `replay_upto` between them, take them back
+(`snapshot.rs`). The virtio-gpu restore in `devices/src/virtio/gpu/virtio_gpu.rs` drives them.
 
 The C ABI in `ffi.rs` is the harness's surface, not limina's: it is the only one the reference
 leg has, so both legs are driven through it. `harness/abi/symbols.txt` and

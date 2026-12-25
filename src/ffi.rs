@@ -274,6 +274,7 @@ fn errno(e: renderer::Error) -> c_int {
         | MalformedContent(_)
         | MalformedSync(_)
         | JournalRefused(_)
+        | UnknownPart(_)
         | ClassicRefused(_)
         | ClaimRefused(_)
         | Native(_)
