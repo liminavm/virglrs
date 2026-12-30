@@ -753,6 +753,73 @@ impl Surface {
         }
     }
 
+    /// Copy a box of one plane out of this surface or into it: `rows` rows of `row_bytes`, from
+    /// byte `at[0]` of row `at[1]`.
+    ///
+    /// `false`, with nothing copied, if the box is not wholly inside the plane, the caller's slice
+    /// is not the box's size, or the surface will not lock or has no address for the plane.
+    pub fn copy_box(
+        &self,
+        plane: u32,
+        at: [usize; 2],
+        row_bytes: usize,
+        rows: usize,
+        copy: crate::surface::BoxCopy<'_>,
+    ) -> bool {
+        use crate::surface::BoxCopy;
+        let Some((shape, pitch)) = self.plane(plane) else {
+            return false;
+        };
+        let pitch = pitch as usize;
+        let fits = |from: usize, n: usize, size: usize| from <= size && n <= size - from;
+        if !fits(at[0], row_bytes, pitch) || !fits(at[1], rows, shape.height as usize) {
+            return false;
+        }
+        let (theirs, lock) = match &copy {
+            BoxCopy::Out(dst) => (dst.len(), LOCK_READ_ONLY),
+            BoxCopy::In(src) => (src.len(), LOCK_READ_WRITE),
+        };
+        if row_bytes.checked_mul(rows) != Some(theirs) {
+            return false;
+        }
+        if theirs == 0 {
+            return true;
+        }
+        // SAFETY: the surface is live and owned by `self`; the lock is balanced by the unlock
+        // below with the same options, as IOSurface requires.
+        if unsafe { IOSurfaceLock(self.as_ref(), lock, core::ptr::null_mut()) } != 0 {
+            return false;
+        }
+        // SAFETY: the plane index was checked against the surface's own plane count, so the base
+        // address is the kernel's for a plane that exists. Every row is `row_bytes` from byte
+        // `at[0]` of a row below `shape.height`, and `at[0] + row_bytes <= pitch`, so it is inside
+        // the plane. The caller's slice was just checked to hold `rows` rows of `row_bytes`, and
+        // is a Rust slice, which this mapping is never handed out as.
+        unsafe {
+            let base = IOSurfaceGetBaseAddressOfPlane(self.as_ref(), plane as usize).cast::<u8>();
+            if !base.is_null() {
+                let first = base.add(at[1] * pitch + at[0]);
+                match copy {
+                    BoxCopy::Out(dst) => {
+                        for (r, to) in dst.chunks_exact_mut(row_bytes).enumerate() {
+                            let from = first.add(r * pitch);
+                            core::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), row_bytes);
+                        }
+                    }
+                    BoxCopy::In(src) => {
+                        for (r, from) in src.chunks_exact(row_bytes).enumerate() {
+                            let to = first.add(r * pitch);
+                            core::ptr::copy_nonoverlapping(from.as_ptr(), to, row_bytes);
+                        }
+                    }
+                }
+            }
+            // SAFETY: balanced against the lock above, with the same options.
+            IOSurfaceUnlock(self.as_ref(), lock, core::ptr::null_mut());
+            !base.is_null()
+        }
+    }
+
     /// Copy a decoded plane's rows into this surface, which has no planes of its own: one plane
     /// of a decode target that is a resource per plane. [`Self::write_plane`]'s contract, with
     /// the surface's own extent and pitch standing for the plane's.

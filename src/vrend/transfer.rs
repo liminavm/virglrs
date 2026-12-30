@@ -19,9 +19,10 @@ use super::formats::{Description, Entry, Table};
 use super::gl::gles::*;
 use super::gl::{BoundProgram, GLenum, GLint, GLsizei, Gl, TextureName, pixel_bytes};
 use super::proto::{Box3, Format};
-use super::resource::{Resource, Storage};
+use super::resource::{Planes, Resource, Storage};
 use crate::guest_mem::{Cursor, Iov, Source};
 use crate::ids::{ContextId, ResourceHandle};
+use crate::surface::BoxCopy;
 use std::fmt;
 
 /// Where a transfer lands in the resource, and how the guest laid it out in the pages.
@@ -91,8 +92,8 @@ pub enum Error {
     /// The format cannot be read back through GL, and the destination is not the resource's own
     /// pages -- so there is nothing to say the guest does not already hold.
     NotReadable,
-    /// The format lays the picture out in more than one plane, and a texture transfer moves it
-    /// through a single GL triple. There is no reading of the request that is not garbage.
+    /// The format lays the picture out in more than one plane, and nothing says which of them the
+    /// transfer is for: see [`plane_box`].
     PlanarTexture,
     /// The driver refused.
     GlError(GLenum),
@@ -120,7 +121,7 @@ impl fmt::Display for Error {
             Error::Unsupported => f.write_str("the host cannot serve that transfer"),
             Error::NotReadable => f.write_str("the format cannot be read back"),
             Error::PlanarTexture => {
-                f.write_str("the format has more than one plane and cannot be transferred as one")
+                f.write_str("the format has more than one plane and the transfer names none")
             }
             Error::GlError(e) => write!(f, "GL error {e:#x}"),
         }
@@ -482,6 +483,70 @@ pub fn record(
     }
 }
 
+/// One plane's part of a transfer of a composite decode target.
+struct PlaneBox {
+    plane: u32,
+    /// The box's first byte in its row, and its first row.
+    at: [usize; 2],
+    layout: Layout,
+}
+
+/// Which plane of a composite decode target a transfer moves, and which box of it.
+///
+/// The guest sees the target as a resource per plane, each with its own format and extent, over one
+/// allocation that holds them tight and in order. Its box is in the plane's pixels, and the plane
+/// itself is said by nothing but the offset into that allocation -- so the pages have to be the
+/// target's own. A copy through a staging buffer says how far into the staging buffer it is, which
+/// names no plane.
+fn plane_box(
+    res: &Resource,
+    planes: &Planes,
+    own_pages: bool,
+    info: &Info,
+    size: u64,
+) -> Result<PlaneBox, Error> {
+    if !own_pages {
+        return Err(Error::PlanarTexture);
+    }
+    let (w, h) = (res.args.width, res.args.height);
+    let chroma_at = w as u64 * h as u64;
+    let plane = u32::from(info.offset >= chroma_at);
+    let bytes = planes.geometry(plane).ok_or(Error::Unsupported)?.bytes_per_element as u64;
+    // The guest's own arithmetic, from the extent it created the target with.
+    let (w, h) = if plane == 0 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+    let b = &info.region;
+    let within =
+        |at: i32, n: i32, extent: u32| at >= 0 && n >= 0 && at as i64 + n as i64 <= extent as i64;
+    let flat = info.level == 0 && b.z == 0 && b.depth == 1;
+    if !flat || !within(b.x, b.width, w) || !within(b.y, b.height, h) {
+        return Err(Error::BoxOutOfRange);
+    }
+    // An empty box moves nothing, whichever way it is empty.
+    let (across, down) =
+        if b.width == 0 || b.height == 0 { (0, 0) } else { (b.width as u64, b.height as u64) };
+    let row = across * bytes;
+    let stride = if info.stride != 0 { info.stride as u64 } else { w as u64 * bytes };
+    if stride < row {
+        return Err(Error::StrideShort { stride, row });
+    }
+    let layout = Layout {
+        block: bytes,
+        blocks_wide: across,
+        blocks_high: down,
+        depth: 1,
+        stride,
+        layer_stride: stride * down,
+        compressed: false,
+    };
+    let span = if down == 0 { 0 } else { layout.span() };
+    let end =
+        info.offset.checked_add(span).ok_or(Error::SpanOverflows { offset: info.offset, span })?;
+    if end > size {
+        return Err(Error::PastPages { end, pages: size });
+    }
+    Ok(PlaneBox { plane, at: [b.x as usize * bytes as usize, b.y as usize], layout })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn write(
     gl: &Gl,
@@ -493,6 +558,22 @@ pub fn write(
     pages: &Source<'_>,
     info: &Info,
 ) -> Result<(), Error> {
+    if let Some(planes) = res.planes() {
+        let own_pages = own.is_some_and(|own| own.same_pages(pages));
+        let p = plane_box(res, planes, own_pages, info, pages.len())?;
+        let data = staging.take(p.layout.total() as usize);
+        if !gather(pages, info, &p.layout, data) {
+            return Err(Error::IovOutOfRange);
+        }
+        // What was drawn before this from the picture there still has to read that picture.
+        gl.finish();
+        let (row, rows) = (p.layout.row() as usize, p.layout.blocks_high as usize);
+        if !planes.surface().copy_box(p.plane, p.at, row, rows, BoxCopy::In(data)) {
+            return Err(Error::Unsupported);
+        }
+        planes.delivered();
+        return Ok(());
+    }
     let b = info.region;
     if !contains_box(res, &b, info.level) {
         return Err(Error::BoxOutOfRange);
@@ -1083,6 +1164,17 @@ pub fn read(
     pages: &Iov<'_>,
     info: &Info,
 ) -> Result<(), Error> {
+    if let Some(planes) = res.planes() {
+        let own_pages = own.is_some_and(|own| own.same_pages(&pages.source()));
+        let p = plane_box(res, planes, own_pages, info, pages.len())?;
+        let data = staging.take(p.layout.total() as usize);
+        let (row, rows) = (p.layout.row() as usize, p.layout.blocks_high as usize);
+        if !planes.surface().copy_box(p.plane, p.at, row, rows, BoxCopy::Out(data)) {
+            return Err(Error::Unsupported);
+        }
+        let landed = scatter(pages, info, &p.layout, data);
+        return landed.then_some(()).ok_or(Error::IovOutOfRange);
+    }
     let b = info.region;
     if !contains_box(res, &b, info.level) {
         return Err(Error::BoxOutOfRange);

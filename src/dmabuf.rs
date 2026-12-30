@@ -523,6 +523,18 @@ impl Surface {
         true
     }
 
+    /// Copy a box of one plane. Only a composite decode target asks, and none is backable here.
+    pub fn copy_box(
+        &self,
+        _plane: u32,
+        _at: [usize; 2],
+        _row_bytes: usize,
+        _rows: usize,
+        _copy: crate::surface::BoxCopy<'_>,
+    ) -> bool {
+        false
+    }
+
     /// Copy one plane straight out of another surface of the same shape.
     pub fn copy_plane_from(&self, src: &Surface, plane: u32) -> bool {
         let (Some((shape, _)), Some((src_shape, src_pitch))) =

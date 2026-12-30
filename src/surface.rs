@@ -56,6 +56,12 @@ pub struct PlaneLayout {
     pub pitch: u32,
 }
 
+/// Which way [`Surface::copy_box`] moves a box of a plane, and the caller's rows, laid out tight.
+pub enum BoxCopy<'a> {
+    Out(&'a mut [u8]),
+    In(&'a [u8]),
+}
+
 /// The planes an allocation was described with, at most [`MAX_PLANES`] of them.
 ///
 /// The count and the array are reconciled once, here, and read as one slice: a reader is never

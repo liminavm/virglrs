@@ -3786,6 +3786,94 @@ mod tests {
         );
     }
 
+    /// A guest maps a decoded picture a plane at a time: the box is in the plane's pixels and the
+    /// offset into the target's own pages says which plane. Refused, `vaGetImage` handed out
+    /// zeros -- a green picture -- and mpv lost its GL context.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_transfer_of_a_two_plane_decode_target_moves_the_plane_its_offset_names() {
+        use crate::vrend::encode::encode;
+        use crate::vrend::pipe::TransferDirection;
+        use crate::vrend::proto::{Box3, Command, Transfer};
+        use crate::vrend::resource::Bind;
+        const W: u32 = 102;
+        const H: u32 = 18;
+        const LUMA: usize = (W * H) as usize;
+        const CHROMA: usize = LUMA / 2;
+        let _display = crate::vrend::one_display_at_a_time();
+        let (mut r, ctx, ..) = video_planes(W, H);
+        let target = ResourceHandle::new(3).unwrap();
+        let args = ClassicArgs {
+            target: crate::vrend::pipe::TextureTarget::Texture2d,
+            format: format_named("Y8_U8V8_420_UNORM"),
+            bind: Bind(Bind::SAMPLER_VIEW.0 | Bind::RENDER_TARGET.0),
+            width: W,
+            height: H,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            nr_samples: 0,
+            flags: crate::vrend::resource::ResourceFlags::default(),
+        };
+        // Pages past the picture, as the guest kernel rounds an allocation up.
+        let picture: Vec<u8> = (0..LUMA + CHROMA).map(|i| (i % 251) as u8).collect();
+        let mut pages = picture.clone();
+        pages.resize(4096, 0);
+        let iov = vec![GuestIov { base: crate::abi::VmmPtr(pages.as_mut_ptr().cast()), len: 4096 }];
+        r.resource_create(target, args, iov).expect("a composite decode target");
+        r.ctx_attach_resource(ctx, target);
+
+        let mut go = |offset: usize, [x, y, w, h]: [i32; 4], direction| {
+            let mut wire = Vec::new();
+            encode(
+                &Command::Transfer3d {
+                    transfer: Transfer {
+                        resource: target,
+                        level: 0,
+                        usage: 0,
+                        stride: 0,
+                        layer_stride: 0,
+                        region: Box3 { x, y, z: 0, width: w, height: h, depth: 1 },
+                    },
+                    offset: offset as u32,
+                    direction,
+                },
+                &mut wire,
+            );
+            let wire: Vec<u8> = wire.iter().flat_map(|d| d.to_le_bytes()).collect();
+            matches!(r.submit_cmd(ctx, &wire), Ok(Submitted::Done))
+        };
+        let (w, h) = (W as i32, H as i32);
+        let (up, down) = (TransferDirection::ToHost, TransferDirection::FromHost);
+        assert!(go(0, [0, 0, w, h], up), "the luma goes up");
+        assert!(go(LUMA, [0, 0, w / 2, h / 2], up), "the chroma goes up");
+        // SAFETY: the pages are this test's own, and nothing else is using them.
+        let page = |at: usize| unsafe { (pages.as_ptr() as *mut u8).add(at) };
+        let blank = || (0..4096).for_each(|i| unsafe { page(i).write_volatile(0xfe) });
+        let held = |from: usize, n: usize| -> Vec<u8> {
+            (from..from + n).map(|i| unsafe { page(i).read_volatile() }).collect()
+        };
+        blank();
+        assert!(go(0, [0, 0, w, h], down), "the luma comes back");
+        assert_eq!(held(0, LUMA), picture[..LUMA], "the luma as written");
+        assert!(held(LUMA, CHROMA).iter().all(|&b| b == 0xfe), "and nothing past it");
+        assert!(go(LUMA, [0, 0, w / 2, h / 2], down), "the chroma comes back");
+        assert_eq!(held(LUMA, CHROMA), picture[LUMA..], "the chroma as written");
+
+        // A box of four pixels by two, from the chroma's (3, 2).
+        blank();
+        let at = |row: usize| LUMA + (2 + row) * W as usize + 3 * 2;
+        assert!(go(at(0), [3, 2, 4, 2], down), "a box of the chroma comes back");
+        for row in 0..2 {
+            assert_eq!(held(at(row), 8), picture[at(row)..at(row) + 8], "row {row} of the box");
+            assert_eq!(held(at(row) - 1, 1), [0xfe], "nothing left of it");
+            assert_eq!(held(at(row) + 8, 1), [0xfe], "nothing right of it");
+        }
+
+        // The chroma is half the picture's size: a box that fits the luma alone is no box of it.
+        assert!(!go(LUMA, [0, 0, w, h / 2], down), "a box wider than the chroma");
+    }
+
     /// A guest's VA driver writes a picture into its shared planes with ordinary transfers
     /// (`vaPutImage`, a software decoder's output): the bytes land in the plane's surface, where
     /// another driver importing it reads them.
