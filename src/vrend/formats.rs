@@ -479,7 +479,21 @@ impl Table {
             }
             for row in group.formats {
                 let at = row.format.wire() as usize;
-                if t.entries[at].is_some() {
+                if let Some(first) = &t.entries[at] {
+                    // GLES takes `GL_ALPHA8` for A8 and can neither render it nor read it, so
+                    // what is in one is lost to a snapshot. The C's other spelling, the red
+                    // channel under a swizzle, does both. It keeps the first there; a guest told
+                    // of more than it asks for is no worse off.
+                    let respell = gles
+                        && !first.can_readback
+                        && !group.compressed
+                        && group.when == When::Always
+                        && row.internalformat != first.gl.internalformat;
+                    if let Some(e) = respell.then(|| probe_row(gl, features, row)).flatten()
+                        && e.can_readback
+                    {
+                        t.entries[at] = Some(e);
+                    }
                     continue;
                 }
                 stand_ins[at] = group.when == When::SamplerOnly;

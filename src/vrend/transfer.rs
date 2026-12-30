@@ -1142,36 +1142,51 @@ pub fn read(
             // a framebuffer cannot read it; GLES has only the framebuffer, and past it only the
             // readonly answer.
             let desktop = !features.api().is_gles();
-            // GLES can neither fetch compressed blocks nor render into them, but it can copy them
-            // into an uncompressed texture whose texel is one block, and read that. The readonly
-            // answer is the guest's own pages, which hold what the texture holds only while
-            // nothing but transfers from them has written it.
-            if !desktop && l.compressed && features.has(Feature::copy_image) {
+            // GLES can neither fetch the texels of a format it does not render nor read them all
+            // of some it does, but it can copy them, compressed blocks included, into a texture of
+            // integers whose texel is one block, and read that. The readonly answer is the guest's
+            // own pages, which hold what the texture holds only while nothing but transfers from
+            // them has written it.
+            let invert = res.y_0_top();
+            let blocks = l.clone();
+            let by_copy = |staging: &mut Staging| -> Result<(), Error> {
                 let Storage::Texture(t) = &res.storage else {
                     return Err(Error::Unsupported);
                 };
+                if desktop || !features.has(Feature::copy_image) {
+                    return readonly();
+                }
+                let l = &blocks;
                 let total = usize::try_from(l.total()).map_err(|_| Error::IovOutOfRange)?;
                 let data = staging.take(total);
                 let layer = l.layer() as usize;
+                let flip = invert && !l.compressed;
+                let y =
+                    if flip { res.height_at(info.level) as GLint - b.y - b.height } else { b.y };
                 for d in 0..l.depth as usize {
-                    let origin = [b.x, b.y, b.z + d as GLint];
+                    let origin = [b.x, y, b.z + d as GLint];
                     let dst = &mut data[d * layer..(d + 1) * layer];
-                    let read = read_blocks(gl, t.name, t.target, info.level, origin, &b, &l, dst);
+                    let read = read_blocks(gl, t.name, t.target, info.level, origin, &b, l, dst);
                     if let Err(e) = read {
                         eprintln!("[virglrs] readback of {}: {e}", res.args.format.name());
                         return readonly();
                     }
                 }
-                if !scatter(pages, info, &l, data) {
+                if entry.stores_bgra_as_rgba() {
+                    swizzle_bgra(data);
+                }
+                if flip {
+                    flip_rows(data, l);
+                }
+                if !scatter(pages, info, l, data) {
                     return Err(Error::IovOutOfRange);
                 }
-                return Ok(());
-            }
-            if !can_readpixels && !desktop {
-                return readonly();
+                Ok(())
+            };
+            if !desktop && (l.compressed || !can_readpixels) {
+                return by_copy(staging);
             }
             let format_name = res.args.format.name();
-            let invert = res.y_0_top();
             let compressed = l.compressed;
             let l = l.as_gl(entry, b.width as u64, b.height as u64);
             let total = usize::try_from(l.total()).map_err(|_| Error::IovOutOfRange)?;
@@ -1198,13 +1213,11 @@ pub fn read(
                     b.height,
                     dst,
                 );
-                if let Err(e) = r {
+                if r.is_err() {
                     if !desktop {
-                        // A read the driver refused falls back to the readonly answer, as in
-                        // the C: the guest is told either that it already holds the bytes, or
-                        // nothing.
-                        eprintln!("[virglrs] readback of {}: {e}", format_name);
-                        return readonly();
+                        // GLES need not read a format in its own layout: two 16-bit channels are
+                        // one it refuses.
+                        return by_copy(staging);
                     }
                     by_framebuffer = false;
                 }
@@ -1236,10 +1249,10 @@ pub fn read(
     }
 }
 
-/// Read one layer of a compressed box as its blocks, laid out as `l`: copy them into a texture
-/// of the integer format whose texel is one block, and read that through a framebuffer. The
-/// copy is `glCopyImageSubData`, which matches a compressed format to an uncompressed one by
-/// block size; 8 and 16 bytes are the only sizes a compressed format here has.
+/// Read one layer of a box as its blocks, laid out as `l`: copy them into a texture of the integer
+/// format whose texel is one block, and read that through a framebuffer. The copy is
+/// `glCopyImageSubData`, which matches two formats by block size; a block of three channels has no
+/// integer format a framebuffer takes.
 #[allow(clippy::too_many_arguments)]
 fn read_blocks(
     gl: &Gl,
@@ -1251,9 +1264,12 @@ fn read_blocks(
     l: &Layout,
     dst: &mut [u8],
 ) -> Result<(), Error> {
-    let (internal, words) = match l.block {
-        8 => (GL_RG32UI, 2),
-        16 => (GL_RGBA32UI, 4),
+    let internal = match l.block {
+        1 => GL_R8UI,
+        2 => GL_R16UI,
+        4 => GL_R32UI,
+        8 => GL_RG32UI,
+        16 => GL_RGBA32UI,
         _ => return Err(Error::Unsupported),
     };
     let (bw, bh) = (l.blocks_wide as GLsizei, l.blocks_high as GLsizei);
@@ -1275,7 +1291,7 @@ fn read_blocks(
     );
     let copy_err = gl.drain_errors();
     // An integer framebuffer always reads as `GL_RGBA_INTEGER`/`GL_UNSIGNED_INT`, four words a
-    // texel whatever the format holds; an 8-byte block is the first two.
+    // texel whatever the format holds; a block is the first bytes of them.
     let mut texels = vec![0u8; bw as usize * bh as usize * 16];
     let previous = gl.framebuffer_binding();
     let fb = gl.gen_framebuffer();
@@ -1300,7 +1316,7 @@ fn read_blocks(
         let out = r * l.row() as usize;
         let to = dst.get_mut(out..out + bw as usize * block).ok_or(Error::BoxOutOfRange)?;
         for (to, texel) in to.chunks_exact_mut(block).zip(row.as_chunks::<16>().0) {
-            to.copy_from_slice(&texel[..words * 4]);
+            to.copy_from_slice(&texel[..block]);
         }
     }
     Ok(())

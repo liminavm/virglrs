@@ -6704,6 +6704,87 @@ mod tests {
         }
     }
 
+    /// On GLES, a texture of any plain format a guest may sample reads back what was uploaded into
+    /// it, into pages other than the ones it came from. A snapshot keeps a texture by reading it, so
+    /// one that cannot be read is empty after a restore: Qt keeps its glyphs in `A8_UNORM`, and a
+    /// Plasma desktop came back without a letter on it.
+    #[test]
+    fn a_sampled_gles_texture_reads_back_what_was_uploaded() {
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut v = renderer(HostGl::Gles);
+        let (w, h) = (16u32, 8u32);
+        let mut lost = Vec::new();
+        for wire in 0..crate::vrend::proto::FORMAT_MAX {
+            let Some(format) = crate::vrend::proto::Format::from_wire(wire) else { continue };
+            let Some(d) = format.describe() else { continue };
+            let sampled = v.formats.get(format).is_some_and(|e| e.bindings.sampler_view);
+            let plain = (d.block.width, d.block.height) == (1, 1) && !d.is_depth_or_stencil();
+            // Three channels of 32 bits: no framebuffer takes them, and no integer format one does
+            // take has their size to copy into.
+            let no_way = d.block.bits == 96;
+            if !sampled || !plain || no_way || crate::vrend::video::guest_planes(format) > 1 {
+                continue;
+            }
+            let res = ResourceHandle::new(wire + 1).expect("non-zero");
+            let args = resource::Args {
+                target: TextureTarget::Texture2d,
+                format,
+                bind: resource::Bind::SAMPLER_VIEW,
+                width: w,
+                height: h,
+                depth: 1,
+                array_size: 1,
+                last_level: 0,
+                nr_samples: 0,
+                flags: resource::ResourceFlags(0),
+            };
+            if v.resource_create(res, args).is_err() {
+                continue;
+            }
+            let stride = d.stride(w) as u32;
+            let info = transfer::Info {
+                level: 0,
+                stride,
+                layer_stride: 0,
+                offset: 0,
+                region: crate::vrend::proto::Box3 {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    width: w as i32,
+                    height: h as i32,
+                    depth: 1,
+                },
+                synchronized: false,
+            };
+            let mut iov = |bytes: &mut [u8], to_host: bool| {
+                let pages = [crate::abi::GuestIov {
+                    base: crate::abi::VmmPtr(bytes.as_mut_ptr().cast()),
+                    len: bytes.len(),
+                }];
+                let pages = Iov::new(&pages);
+                let through = if to_host {
+                    transfer::Through::ToHost(pages.source())
+                } else {
+                    transfer::Through::ToGuest(&pages)
+                };
+                v.transfer(None, res, None, through, &info)
+            };
+            // Bytes that are a number in any format: small, and never a float's NaN.
+            let mut written: Vec<u8> = (0..stride * h).map(|b| (b % 60) as u8).collect();
+            if iov(&mut written, true).is_err() {
+                continue;
+            }
+            let mut read = vec![0xa5u8; written.len()];
+            match iov(&mut read, false) {
+                Ok(()) if read == written => {}
+                Ok(()) => lost.push(format!("{} reads other bytes", format.name())),
+                Err(e) => lost.push(format!("{}: {e}", format.name())),
+            }
+        }
+        assert!(lost.is_empty(), "{} formats:\n{}", lost.len(), lost.join("\n"));
+    }
+
     /// On a desktop host, a texture of each of these formats reads back the bytes uploaded into
     /// it, whole and after a sub-box upload. Desktop GL clamps a read from a normalized buffer
     /// to [0, 1] unless told not to, which zeroes every negative snorm value; and it uploads
