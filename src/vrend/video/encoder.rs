@@ -622,9 +622,6 @@ impl Service {
     /// again: only a panic ends it, and nothing says the next frame would do better.
     fn start(&mut self, around: Around<'_>) -> Result<Sender<Message>, String> {
         if let Some(thread) = &self.thread {
-            if thread.handle.is_finished() {
-                return Err(GONE.into());
-            }
             return Ok(thread.jobs.clone());
         }
         let Around { gl, winsys, version, share, budget, .. } = around;
