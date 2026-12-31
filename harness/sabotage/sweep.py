@@ -6522,6 +6522,27 @@ SABOTAGES = [
         'a_frames_bytes_and_feedback',
     ),
     (
+        'a cropped picture is copied from the corner of its surface',
+        'src/vrend/video/encoder.rs',
+        '                [x, y, 0],\n',
+        '                [x.min(0), y.min(0), 0],\n',
+        'a_cropped_picture_starts',
+    ),
+    (
+        "the chroma of a cropped picture is taken from the luma's place",
+        'src/vrend/video/encoder.rs',
+        '([x / 2, y / 2], [width / 2, height / 2])',
+        '([x, y], [width / 2, height / 2])',
+        'a_cropped_picture_starts',
+    ),
+    (
+        'a crop is read from the wrong side',
+        'src/vrend/video/encoder.rs',
+        'cropped(codec.extent.0, 4, 8)',
+        'cropped(codec.extent.0, 8, 4)',
+        'a_descriptor_is_read_for_its_picture',
+    ),
+    (
         "success is told of an encoded frame the guest's pages did not take",
         'src/vrend/context.rs',
         '                .filter(|coded| write_later(host, &encode.coded, coded))',
@@ -6584,8 +6605,8 @@ SABOTAGES = [
     (
         'a crop is taken in single samples',
         'src/vrend/video/encoder.rs',
-        '                extent.checked_sub(off.checked_mul(2)?)',
-        '                extent.checked_sub(off.checked_mul(1)?)',
+        '                let after = u32_at(CROPPING + after).checked_mul(2)?;',
+        '                let after = u32_at(CROPPING + after).checked_mul(1)?;',
         'video::encoder',
     ),
     (

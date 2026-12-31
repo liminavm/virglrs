@@ -515,6 +515,41 @@ mod guest {
         assert_eq!(g.feedback(), feedback(Some(100)));
     }
 
+    /// A picture cropped on its left and top starts there. Every sample of a plane's first rows
+    /// differs from those around it, so one read says where the copy began.
+    #[test]
+    fn a_cropped_picture_starts_where_the_crop_says() {
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut g = Guest::new();
+        let luma = |x: u32, y: u32| (x + 3 * y) as u8;
+        let chroma = |x: u32, y: u32| (0x80 + x + 5 * y) as u8;
+        for (y, x) in (0..H).flat_map(|y| (0..W).map(move |x| (y, x))) {
+            g.page(LUMA)[(y * W + x) as usize] = luma(x, y);
+        }
+        for (y, x) in (0..H / 2).flat_map(|y| (0..W / 2).map(move |x| (y, x))) {
+            let at = ((y * W / 2 + x) * 2) as usize;
+            g.page(CHROMA)[at..at + 2].fill(chroma(x, y));
+        }
+        let up = TransferDirection::ToHost;
+        assert!(g.run(&[
+            Guest::transfer(LUMA, (W, H), up),
+            Guest::transfer(CHROMA, (W / 2, H / 2), up),
+        ]));
+        // Eight samples off the left, two off the right, four rows off the top and six off the
+        // bottom.
+        for (at, v) in [(268, 1), (272, 4), (276, 1), (280, 2), (284, 3)] {
+            put(g.page(DESCRIPTOR), at, v);
+        }
+        g.prompter.will(Ok(idr(64, 0)));
+        assert!(g.encodes());
+        assert_eq!(g.prompter.hears(), Said::Opened(W - 10, H - 10));
+        let said = Said::Frame { key: true, luma: luma(8, 4), chroma: chroma(4, 2) };
+        assert_eq!(g.prompter.hears(), said);
+        g.fence(1);
+        g.waits_for(1);
+        assert_eq!(g.feedback(), feedback(Some(64)));
+    }
+
     /// A program draws its next frame into the same surface without waiting for the encoder.
     #[test]
     fn a_picture_changed_after_the_command_is_encoded_as_it_was() {

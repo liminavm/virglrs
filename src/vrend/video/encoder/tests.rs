@@ -53,6 +53,16 @@ fn a_descriptor_is_read_for_its_picture_its_rate_and_its_crop() {
     let read = Request::read(&desc, &codec(1920, 1088), &OFFER).expect("a cropped frame");
     assert_eq!((read.stream.width, read.stream.height), (1920, 1080));
 
+    assert_eq!(read.origin, (0, 0));
+
+    // And off the other sides, which moves where the picture starts.
+    put(&mut desc, 272, 3);
+    put(&mut desc, 276, 5);
+    put(&mut desc, 280, 2);
+    let read = Request::read(&desc, &codec(1920, 1088), &OFFER).expect("cropped on every side");
+    assert_eq!(read.origin, (6, 4));
+    assert_eq!((read.stream.width, read.stream.height), (1904, 1076));
+
     let read = Request::read(&descriptor(0), &codec(64, 64), &OFFER).expect("a P frame");
     assert!(!read.key);
     let read = Request::read(&descriptor(2), &codec(64, 64), &OFFER).expect("an I frame");

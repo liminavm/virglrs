@@ -133,6 +133,9 @@ const MOST_ROOM: usize = 32 << 20;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Request {
     pub stream: Stream,
+    /// Where in the surface the picture starts, in luma samples: what is cropped off the left and
+    /// the top. Even both ways, as the extent is.
+    pub origin: (u32, u32),
     pub key: bool,
     pub rate: Rate,
 }
@@ -201,18 +204,20 @@ impl Request {
         let frames = NonZeroU32::new(u32_at(RATE + 8))
             .zip(NonZeroU32::new(u32_at(RATE + 12)))
             .ok_or(Unserved::NoFrameRate)?;
-        let (width, height) = if u32_at(CROPPING) == 0 {
-            codec.extent
+        let (origin, (width, height)) = if u32_at(CROPPING) == 0 {
+            ((0, 0), codec.extent)
         } else {
-            // 7.4.2.1.1: in units of two luma samples each way, for 4:2:0 progressive.
-            let cropped = |extent: u32, a: usize, b: usize| {
-                let off = u32_at(CROPPING + a).checked_add(u32_at(CROPPING + b))?;
-                extent.checked_sub(off.checked_mul(2)?).filter(|left| *left > 0)
+            // 7.4.2.1.1: in units of two luma samples each way, for 4:2:0 progressive. Where the
+            // picture starts, and how much of it there is.
+            let cropped = |extent: u32, before: usize, after: usize| {
+                let before = u32_at(CROPPING + before).checked_mul(2)?;
+                let after = u32_at(CROPPING + after).checked_mul(2)?;
+                let left = extent.checked_sub(before.checked_add(after)?)?;
+                (left > 0).then_some((before, left))
             };
-            (
-                cropped(codec.extent.0, 4, 8).ok_or(Unserved::Crop)?,
-                cropped(codec.extent.1, 12, 16).ok_or(Unserved::Crop)?,
-            )
+            let (x, width) = cropped(codec.extent.0, 4, 8).ok_or(Unserved::Crop)?;
+            let (y, height) = cropped(codec.extent.1, 12, 16).ok_or(Unserved::Crop)?;
+            ((x, y), (width, height))
         };
         if width % 2 != 0 || height % 2 != 0 {
             return Err(Unserved::OddExtent);
@@ -222,6 +227,7 @@ impl Request {
         }
         Ok(Request {
             stream: Stream { profile: codec.profile, width, height },
+            origin,
             key,
             rate: Rate { bits_per_second, frames },
         })
@@ -499,10 +505,16 @@ impl Service {
         room: usize,
     ) -> Result<Arc<Landing>, String> {
         let (width, height) = (request.stream.width, request.stream.height);
-        let wants = [(width, height), (width / 2, height / 2)];
-        if source.iter().zip(wants).any(|(have, (w, h))| have.width < w || have.height < h) {
+        let (x, y) = request.origin;
+        // Where the picture is in each plane, and its extent there. Chroma has half of both.
+        let wants = [([x, y], [width, height]), ([x / 2, y / 2], [width / 2, height / 2])];
+        let short = |have: &Source, ([x, y], [w, h]): ([u32; 2], [u32; 2])| {
+            // The request holds each sum to the codec's extent.
+            have.width < x + w || have.height < y + h
+        };
+        if source.iter().zip(wants).any(|(have, want)| short(have, want)) {
             return Err(format!(
-                "a {width}x{height} picture out of a {}x{} surface",
+                "a {width}x{height} picture at {x},{y} out of a {}x{} surface",
                 source[0].width, source[0].height
             ));
         }
@@ -513,19 +525,18 @@ impl Service {
         let gl = around.gl;
         gl.drain_errors();
         let copies = source.into_iter().zip(staging.planes.textures(gl)).zip(wants);
-        for ((from, to), (w, h)) in copies {
-            let extent = [w as i32, h as i32, 1];
-            let at = [0, 0, 0];
+        for ((from, to), (at, extent)) in copies {
+            let ([x, y], [w, h]) = (at.map(|v| v as i32), extent.map(|v| v as i32));
             gl.copy_image_sub_data(
                 from.name,
                 GL_TEXTURE_2D,
                 0,
-                at,
+                [x, y, 0],
                 to,
                 GL_TEXTURE_2D,
                 0,
-                at,
-                extent,
+                [0; 3],
+                [w, h, 1],
             );
         }
         let error = gl.drain_errors();
