@@ -1,0 +1,7 @@
+# For what cargo runs in this tree, the tests above all. Nothing that builds this crate as a
+# dependency reads it.
+[env]
+# KosmicKrisp refuses a command buffer past 512 live command allocators, and every GL context the
+# driver has seen keeps a few until the process ends. The tests make hundreds of contexts in one
+# process, where a VM makes a handful, so they get more room. An explicit setting still wins.
+LIMINA_KK_ALLOC_CEILING = "4096"
