@@ -361,6 +361,11 @@ struct StreamKey(u64);
 /// reaches it; past it the render thread waits for the oldest, as it does for a codec's decodes.
 const QUEUE_DEPTH: usize = 4;
 
+/// How many refused frames one context may have waiting for their turn to be told so. They take no
+/// place in the queue, so nothing else holds back a guest that sends them behind a slow one. Past
+/// this a frame fails out of its turn, which a program that waits for its frames never sees.
+pub const MOST_OWED: usize = 64;
+
 /// Two planes of GL textures and the surface they are cut from: where a frame is copied to, and
 /// what the encoder reads.
 struct Staging {

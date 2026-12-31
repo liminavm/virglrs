@@ -583,6 +583,36 @@ mod guest {
         assert_eq!(g.feedback(), feedback(Some(64)));
     }
 
+    /// Refused frames take no place in the encoder's queue, so a guest can send them without end
+    /// behind one that is slow. They fail in their turn up to a number, and at once past it.
+    #[test]
+    fn refused_frames_do_not_pile_up_behind_a_slow_one() {
+        let _display = crate::vrend::one_display_at_a_time();
+        const REFUSED: u32 = 6;
+        let mut g = Guest::new();
+        let _bell = g.r.poll_descriptor().expect("a dup").expect("a waiter");
+        assert!(g.encodes(), "the slow one");
+        g.buffer(REFUSED, Bind::CUSTOM, FEEDBACK_BYTES as u32);
+        g.asks_for(1);
+        for _ in 1..MOST_OWED {
+            assert!(g.run(&[frame(1, CODED, REFUSED)]));
+        }
+        assert_eq!(g.page(REFUSED)[..FEEDBACK_BYTES], [0; FEEDBACK_BYTES], "behind the slow one");
+        assert!(g.run(&[frame(1, CODED, REFUSED)]));
+        assert_eq!(g.page(REFUSED)[..FEEDBACK_BYTES], feedback(None), "there is no more room");
+        assert_eq!(g.feedback(), [0; FEEDBACK_BYTES], "which is nothing to the slow one");
+
+        let other = ContextId::new(2).expect("not zero");
+        g.r.context_create(other, CapsetId::Virgl2, "other".into()).expect("a context");
+        g.r.context_create_fence(other, RingIdx(0), FenceId(8)).expect("the other context");
+        g.waits_for(8);
+
+        g.prompter.will(Ok(idr(64, 0)));
+        g.fence(1);
+        g.waits_for(1);
+        assert_eq!(g.feedback(), feedback(Some(64)));
+    }
+
     /// A program draws its next frame into the same surface without waiting for the encoder.
     #[test]
     fn a_picture_changed_after_the_command_is_encoded_as_it_was() {

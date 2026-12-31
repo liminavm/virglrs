@@ -5652,6 +5652,10 @@ impl Context {
                 if codec.refuse() {
                     eprintln!("[virglrs] video encode: a frame was not encoded: {why}");
                 }
+                if self.encodes.len() >= encoder::MOST_OWED {
+                    write_later(host, &feedback, &encoder::feedback(None));
+                    return Ok(());
+                }
                 encoder::Landing::failed()
             }
         };

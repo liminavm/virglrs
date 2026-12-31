@@ -6529,6 +6529,13 @@ SABOTAGES = [
         'the_hosts_copy_of_a_mappable_buffer',
     ),
     (
+        'refused encodes pile up behind a slow one',
+        'src/vrend/context.rs',
+        '                if self.encodes.len() >= encoder::MOST_OWED {',
+        '                if self.encodes.len() == usize::MAX {',
+        'refused_frames_do_not_pile_up',
+    ),
+    (
         'a cropped picture is copied from the corner of its surface',
         'src/vrend/video/encoder.rs',
         '                [x, y, 0],\n',
