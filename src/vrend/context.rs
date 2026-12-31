@@ -5872,7 +5872,7 @@ fn answerable(
 
 /// Write `bytes` to the start of the buffer `to` was made for: into the guest's pages, which is
 /// what the guest reads, and into the host's own copy where there is one, so that the two agree.
-/// Whether the guest has them.
+/// Whether both have them.
 ///
 /// Nothing is written to a buffer that has gone, or to the one that has its handle now.
 fn write_later(host: &mut Host<'_>, to: &resource::Address, bytes: &[u8]) -> bool {
@@ -5899,16 +5899,27 @@ fn write_later(host: &mut Host<'_>, to: &resource::Address, bytes: &[u8]) -> boo
             }
             shadow.mirrored();
         }
-        Storage::Buffer { name, .. } => {
-            // A binding point no draw reads from.
-            host.gl.bind_buffer(GL_COPY_WRITE_BUFFER, Some(*name));
-            host.gl.buffer_sub_data(GL_COPY_WRITE_BUFFER, 0, bytes);
-            host.gl.bind_buffer(GL_COPY_WRITE_BUFFER, None);
-        }
+        Storage::Buffer { name, .. } => return write_buffer(host.gl, *name, bytes),
         Storage::Guest => {}
         Storage::Texture(_) => unreachable!("`answerable` addresses no texture"),
     }
     true
+}
+
+/// Write `bytes` to the start of buffer `name`, through a scratch copy: a buffer the guest asked to
+/// have mapped is an immutable store that takes no `glBufferSubData`, and is perhaps mapped already
+/// and not to be mapped again. No draw reads from the binding points used.
+fn write_buffer(gl: &Gl, name: BufferName, bytes: &[u8]) -> bool {
+    let scratch = gl.gen_buffer();
+    gl.drain_errors();
+    gl.bind_buffer(GL_COPY_READ_BUFFER, Some(scratch));
+    gl.bind_buffer(GL_COPY_WRITE_BUFFER, Some(name));
+    let written = gl.buffer_data(GL_COPY_READ_BUFFER, bytes, GL_STREAM_DRAW)
+        && gl.copy_buffer_sub_data(0, 0, bytes.len());
+    gl.bind_buffer(GL_COPY_READ_BUFFER, None);
+    gl.bind_buffer(GL_COPY_WRITE_BUFFER, None);
+    gl.delete_buffer(scratch);
+    written && gl.drain_errors() == GL_NO_ERROR
 }
 
 /// Turn a video refusal into a fault, or into the silence a lost frame gets.

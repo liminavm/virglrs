@@ -6517,9 +6517,16 @@ SABOTAGES = [
     (
         "an encoded frame reaches the guest and not the host's copy of its buffer",
         'src/vrend/context.rs',
-        '            host.gl.buffer_sub_data(GL_COPY_WRITE_BUFFER, 0, bytes);',
-        '',
+        '        Storage::Buffer { name, .. } => return write_buffer(host.gl, *name, bytes),',
+        '        Storage::Buffer { .. } => {}',
         'a_frames_bytes_and_feedback',
+    ),
+    (
+        'an encoded frame is written to an immutable buffer in a way it does not take',
+        'src/vrend/context.rs',
+        '        && gl.copy_buffer_sub_data(0, 0, bytes.len());',
+        '        && gl.buffer_sub_data(GL_COPY_WRITE_BUFFER, 0, bytes);',
+        'the_hosts_copy_of_a_mappable_buffer',
     ),
     (
         'a cropped picture is copied from the corner of its surface',

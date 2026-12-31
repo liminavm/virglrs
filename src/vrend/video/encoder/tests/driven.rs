@@ -350,7 +350,19 @@ mod guest {
             target: TextureTarget,
             format_name: &str,
             bind: Bind,
+            extent: (u32, u32),
+        ) {
+            self.resource_with(n, target, format_name, bind, extent, ResourceFlags::default());
+        }
+
+        fn resource_with(
+            &mut self,
+            n: u32,
+            target: TextureTarget,
+            format_name: &str,
+            bind: Bind,
             (width, height): (u32, u32),
+            flags: ResourceFlags,
         ) {
             let mut page = Box::new([0u8; PAGE]);
             let iov = vec![GuestIov { base: VmmPtr(page.as_mut_ptr().cast()), len: PAGE }];
@@ -364,7 +376,7 @@ mod guest {
                 array_size: 1,
                 last_level: 0,
                 nr_samples: 0,
-                flags: ResourceFlags::default(),
+                flags,
             };
             self.r.resource_create(handle(n), args, iov).expect("a resource");
             self.r.ctx_attach_resource(ctx(), handle(n));
@@ -513,6 +525,27 @@ mod guest {
         g.fence(7);
         assert_eq!(g.retired.recv_timeout(Duration::from_secs(20)), Ok(7));
         assert_eq!(g.feedback(), feedback(Some(100)));
+    }
+
+    /// A buffer the guest may map is an immutable store, which not every write reaches.
+    #[test]
+    fn the_hosts_copy_of_a_mappable_buffer_has_the_frame_too() {
+        let _display = crate::vrend::one_display_at_a_time();
+        const MAPPABLE: u32 = 6;
+        let flags = ResourceFlags(ResourceFlags::MAP_PERSISTENT.0 | ResourceFlags::MAP_COHERENT.0);
+        let mut g = Guest::new();
+        let buffer = TextureTarget::Buffer;
+        g.resource_with(MAPPABLE, buffer, "R8_UNORM", VERTEX_BUFFER, (ROOM, 1), flags);
+        let coded = idr(700, 0x33);
+        g.prompter.will(Ok(coded.clone()));
+        assert!(g.run(&[frame(1, MAPPABLE, FEEDBACK)]));
+        g.fence(1);
+        g.waits_for(1);
+        assert_eq!(g.feedback(), feedback(Some(700)));
+        assert_eq!(g.page(MAPPABLE)[..700], coded);
+        g.page(MAPPABLE).fill(0);
+        assert!(g.run(&[Guest::transfer(MAPPABLE, (ROOM, 1), TransferDirection::FromHost)]));
+        assert_eq!(g.page(MAPPABLE)[..700], coded, "and the host's copy agrees");
     }
 
     /// A picture cropped on its left and top starts there. Every sample of a plane's first rows
