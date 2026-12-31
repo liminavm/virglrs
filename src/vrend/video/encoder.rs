@@ -23,6 +23,7 @@
 //! **Every frame is answered.** A fence waits for the landing, so an encoder that says nothing would
 //! hold the guest's desktop still: [`Encoder::encode`] has to return, whatever became of the frame.
 
+use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
 use std::sync::mpsc::{Receiver, SendError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -433,10 +434,21 @@ struct Job {
     source: Staging,
     /// Signalled once the copy has been made. `None` where the driver gave no sync and the copy
     /// was finished instead.
-    drawn: Option<Fence>,
+    drawn: Option<Drawn>,
     room: usize,
     landing: Owed,
     place: Place,
+}
+
+/// A copy's fence, on its way to the thread that spends it. A [`Fence`] dropped unspent panics, which
+/// under a panic is an abort; the jobs a dying thread leaves are dropped by it, and with no context to
+/// spend theirs in. Those few are leaked, once, since no thread comes after.
+struct Drawn(ManuallyDrop<Fence>);
+
+impl Drawn {
+    fn into_fence(self) -> Fence {
+        ManuallyDrop::into_inner(self.0)
+    }
 }
 
 enum Message {
@@ -591,7 +603,7 @@ impl Service {
             key,
             request,
             source: staging,
-            drawn,
+            drawn: drawn.map(|fence| Drawn(ManuallyDrop::new(fence))),
             room: room.min(MOST_ROOM),
             landing: Owed(Arc::clone(&landing)),
             place,
@@ -599,7 +611,7 @@ impl Service {
         if let Err(SendError(back)) = jobs.send(Message::Encode(Box::new(job))) {
             if let Message::Encode(job) = back {
                 self.shared.idle().push(job.source);
-                job.drawn.into_iter().for_each(|drawn| gl.fence_delete(drawn));
+                job.drawn.into_iter().for_each(|drawn| gl.fence_delete(drawn.into_fence()));
             }
             return Err(GONE.into());
         }
@@ -699,7 +711,7 @@ fn run(
         match message {
             Message::Encode(job) => {
                 let Job { key, request, source, drawn, room, landing, place } = *job;
-                if let Some(drawn) = drawn {
+                if let Some(drawn) = drawn.map(Drawn::into_fence) {
                     wait_out(gl, &drawn);
                     gl.fence_delete(drawn);
                 }
