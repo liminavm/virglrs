@@ -75,6 +75,9 @@ impl Prompter {
     }
 }
 
+/// The loss that has the encoder panic instead of reporting one.
+const PANIC: &str = "the script says to panic";
+
 struct Encoding(Arc<Script>);
 
 impl Encoders for Encoding {
@@ -97,9 +100,13 @@ impl Encoder for Playing {
         let first = |plane| picture.surface.read_plane_row(plane, 0).expect("a plane")[0];
         let said = Said::Frame { key: picture.key, luma: first(0), chroma: first(1) };
         let _ = self.0.said.send(said);
-        let answers = self.0.answers.lock().expect("one frame at a time");
+        let answer = self.0.answers.lock().expect("one frame at a time").recv();
         // A test that ended, or failed, answers nothing more and must not hang on its teardown.
-        answers.recv().unwrap_or_else(|_| Err(Lost::Stream("the test is over".into())))
+        let answer = answer.unwrap_or_else(|_| Err(Lost::Stream("the test is over".into())));
+        if matches!(&answer, Err(Lost::Frame(why)) if why == PANIC) {
+            panic!("{PANIC}");
+        }
+        answer
     }
 }
 
@@ -611,6 +618,29 @@ mod guest {
         g.fence(1);
         g.waits_for(1);
         assert_eq!(g.feedback(), feedback(Some(64)));
+    }
+
+    /// An embedder that unwinds has only the encode thread end. No fence is left waiting for it, for
+    /// the frame it had or for those behind, and the renderer goes on and goes as it would.
+    #[test]
+    fn a_panic_on_the_encode_thread_fails_every_frame_and_holds_no_fence() {
+        let _display = crate::vrend::one_display_at_a_time();
+        let mut g = Guest::new();
+        let _bell = g.r.poll_descriptor().expect("a dup").expect("a waiter");
+        for _ in 0..3 {
+            assert!(g.encodes());
+        }
+        g.fence(1);
+        g.prompter.will(Err(Lost::Frame(PANIC.into())));
+        g.waits_for(1);
+        assert_eq!(g.feedback(), feedback(None));
+        for id in 2..4 + QUEUE_DEPTH as u64 {
+            assert!(g.encodes(), "the context lives");
+            g.fence(id);
+            g.waits_for(id);
+            assert_eq!(g.feedback(), feedback(None));
+        }
+        drop(g);
     }
 
     /// A program draws its next frame into the same surface without waiting for the encoder.

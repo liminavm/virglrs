@@ -6536,6 +6536,27 @@ SABOTAGES = [
         'refused_frames_do_not_pile_up',
     ),
     (
+        'a frame dropped unanswered holds its fence for good',
+        'src/vrend/video/encoder.rs',
+        '        if !self.0.is_landed() {',
+        '        if self.0.is_landed() {',
+        'a_frame_dropped_on_its_way',
+    ),
+    (
+        'a frame sent to an encode thread that is gone panics the renderer',
+        'src/vrend/video/encoder.rs',
+        '            return Err(GONE.into());\n        }\n        Ok(landing)',
+        '            panic!("{GONE}");\n        }\n        Ok(landing)',
+        'a_panic_on_the_encode_thread',
+    ),
+    (
+        'the renderer panics as it goes, over an encode thread that did',
+        'src/vrend/video/encoder.rs',
+        '            let _panicked = handle.join();',
+        '            handle.join().expect("no panic");',
+        'a_panic_on_the_encode_thread',
+    ),
+    (
         'a cropped picture is copied from the corner of its surface',
         'src/vrend/video/encoder.rs',
         '                [x, y, 0],\n',

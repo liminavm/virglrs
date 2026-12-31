@@ -102,6 +102,49 @@ fn a_descriptor_that_asks_for_what_is_not_offered_is_refused_by_name() {
     assert!(sized(3840, 2160).is_ok());
 }
 
+// ---- the answer ----
+
+/// A fence waits for the landing and for nothing else, so a frame that is dropped anywhere on its
+/// way -- in the queue of a thread that is gone, or under a panic -- has to have been answered.
+#[test]
+fn a_frame_dropped_on_its_way_has_failed() {
+    let landing = Landing::new();
+    drop(Owed(Arc::clone(&landing)));
+    assert!(landing.is_landed());
+    assert_eq!(landing.take(), None);
+
+    let (jobs, queue) = std::sync::mpsc::channel();
+    let waiting: Vec<_> = (0..3).map(|_| Landing::new()).collect();
+    for landing in &waiting {
+        jobs.send(Owed(Arc::clone(landing))).expect("the queue is there");
+    }
+    let thread = std::thread::spawn(move || {
+        let _taken: Owed = queue.recv().expect("three were sent");
+        panic!("the encode thread's own fault");
+    });
+    waiting.iter().for_each(|landing| landing.wait());
+    assert!(thread.join().is_err());
+
+    let landing = Landing::new();
+    Owed(Arc::clone(&landing)).land(Some(vec![7]));
+    assert_eq!(landing.take(), Some(vec![7]), "an answer given stands");
+}
+
+/// A panic under the landing's lock is nobody else's.
+#[test]
+fn a_poisoned_landing_is_still_answered_and_read() {
+    let landing = Landing::new();
+    let holder = Arc::clone(&landing);
+    let held = std::thread::spawn(move || {
+        let _held = holder.stage.lock();
+        panic!("with the lock held");
+    });
+    assert!(held.join().is_err());
+    landing.land(None);
+    landing.wait();
+    assert!(landing.is_landed());
+}
+
 #[test]
 fn feedback_says_a_size_only_with_success() {
     assert_eq!(feedback(Some(0x0102_0304)), [2, 0, 0, 0, 4, 3, 2, 1]);

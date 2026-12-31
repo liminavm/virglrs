@@ -738,7 +738,9 @@ buildable throughout as the A-side reference.
 
   A frame that cannot be served fails by its feedback, with a size of zero. A command that could not
   have come from a working driver poisons its context. A codec's first frame, and its first after a
-  lost frame or a restore, is an IDR whatever the guest asked for. `VIDEO_ENCODE_H264`
+  lost frame or a restore, is an IDR whatever the guest asked for. A frame dropped unanswered, by a
+  panic on the encode thread or in the queue it leaves behind, has failed: an embedder may unwind, and
+  a fence waits for the answer. The thread is not started again. `VIDEO_ENCODE_H264`
   (`src/vrend/caps.rs`) is a bit no guest reads yet, so it can still move: Mesa has to agree to a
   name for it. The standard list of video capabilities stays decode-only, because a guest that saw an
   entry there would use it without knowing the rest.

@@ -24,8 +24,8 @@
 //! hold the guest's desktop still: [`Encoder::encode`] has to return, whatever became of the frame.
 
 use std::num::NonZeroU32;
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::mpsc::{Receiver, SendError, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::bitstream::NalUnits;
 use super::{Profile, h264};
@@ -45,8 +45,8 @@ use crate::vrend::waiter::wait_out;
 /// Given in [`Callbacks`](crate::embedder::Callbacks). Without one, or with one that offers
 /// nothing, a guest is told of no encoder and every command that wants one is refused.
 pub trait Encoders: Send + Sync {
-    /// What can be encoded, or `None` for nothing. Asked once, as the renderer comes up: the guest
-    /// is told then, and is not told again.
+    /// What can be encoded, or `None` for nothing. Asked once, as the renderer comes up, and only
+    /// where the answer is what the guest is told: it is not told again.
     fn offer(&self) -> Option<Offer>;
 
     /// Start encoding one stream. Called on the encode thread, and again for the same guest codec
@@ -287,7 +287,7 @@ impl Landing {
     pub fn wait(&self) {
         let mut stage = self.lock();
         while matches!(*stage, Stage::InFlight) {
-            stage = self.landed.wait(stage).expect("the landing lock is never held across a panic");
+            stage = self.landed.wait(stage).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -300,7 +300,27 @@ impl Landing {
     }
 
     fn lock(&self) -> MutexGuard<'_, Stage> {
-        self.stage.lock().expect("the landing lock is never held across a panic")
+        // Whole at every moment, so a panic under the lock takes nothing from whoever is next.
+        self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A frame's answer, while it is owed. Dropped without one it is a failure, whatever dropped it: a
+/// panic may unwind here, since that is the embedder's profile to choose, and a fence that waits for
+/// a frame nobody has any more would hold the guest for good.
+struct Owed(Arc<Landing>);
+
+impl Owed {
+    fn land(self, coded: Option<Vec<u8>>) {
+        self.0.land(coded);
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if !self.0.is_landed() {
+            self.0.land(None);
+        }
     }
 }
 
@@ -383,14 +403,14 @@ struct Shared {
 
 impl Shared {
     fn idle(&self) -> MutexGuard<'_, Vec<Staging>> {
-        self.idle.lock().expect("the idle copies are never held across a panic")
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Take a place in the queue, waiting for one if there is none.
     fn place(self: &Arc<Self>) -> Place {
-        let mut queued = self.queued.lock().expect("the queue count is never held across a panic");
+        let mut queued = self.queued.lock().unwrap_or_else(PoisonError::into_inner);
         while *queued >= QUEUE_DEPTH {
-            queued = self.room.wait(queued).expect("the queue count is never held across a panic");
+            queued = self.room.wait(queued).unwrap_or_else(PoisonError::into_inner);
         }
         *queued += 1;
         Place(Arc::clone(self))
@@ -402,7 +422,7 @@ struct Place(Arc<Shared>);
 
 impl Drop for Place {
     fn drop(&mut self) {
-        *self.0.queued.lock().expect("the queue count is never held across a panic") -= 1;
+        *self.0.queued.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         self.0.room.notify_one();
     }
 }
@@ -415,7 +435,7 @@ struct Job {
     /// was finished instead.
     drawn: Option<Fence>,
     room: usize,
-    landing: Arc<Landing>,
+    landing: Owed,
     place: Place,
 }
 
@@ -437,6 +457,9 @@ pub struct Service {
     thread: Option<Thread>,
     streams: u64,
 }
+
+/// Why a frame fails once the encode thread has.
+const GONE: &str = "the encode thread is gone, and no more video is encoded";
 
 struct Thread {
     jobs: Sender<Message>,
@@ -469,16 +492,17 @@ impl Service {
     /// offered what this can serve and nothing it could only refuse.
     pub fn new(encoders: Option<&Arc<dyn Encoders>>, features: &Features) -> Option<Service> {
         let encoders = encoders?;
-        let offer = encoders.offer()?;
         // The surface a frame is copied into is a composite target's, so one is there exactly when
         // the other is.
         if !features.adopts_iosurfaces() || !features.has(Feature::copy_image) {
             eprintln!(
-                "[virglrs] vrend: there is a video encoder, and this host's GL cannot give it a \
-                 frame; none is offered"
+                "[virglrs] vrend: this host's GL cannot give a video encoder its frames; none is \
+                 offered"
             );
             return None;
         }
+        // Last, so that being asked means being passed on to the guest.
+        let offer = encoders.offer()?;
         eprintln!(
             "[virglrs] vrend: video encode H.264, up to {}x{}",
             offer.max_width, offer.max_height
@@ -569,17 +593,26 @@ impl Service {
             source: staging,
             drawn,
             room: room.min(MOST_ROOM),
-            landing: Arc::clone(&landing),
+            landing: Owed(Arc::clone(&landing)),
             place,
         };
-        jobs.send(Message::Encode(Box::new(job)))
-            .expect("the encode thread runs until the service is dropped");
+        if let Err(SendError(back)) = jobs.send(Message::Encode(Box::new(job))) {
+            if let Message::Encode(job) = back {
+                self.shared.idle().push(job.source);
+                job.drawn.into_iter().for_each(|drawn| gl.fence_delete(drawn));
+            }
+            return Err(GONE.into());
+        }
         Ok(landing)
     }
 
-    /// The way into the encode thread, which the first frame starts.
+    /// The way into the encode thread, which the first frame starts. One that ended is not started
+    /// again: only a panic ends it, and nothing says the next frame would do better.
     fn start(&mut self, around: Around<'_>) -> Result<Sender<Message>, String> {
         if let Some(thread) = &self.thread {
+            if thread.handle.is_finished() {
+                return Err(GONE.into());
+            }
             return Ok(thread.jobs.clone());
         }
         let Around { gl, winsys, version, share, budget, .. } = around;
@@ -624,8 +657,10 @@ impl Drop for Service {
     /// Every frame queued is answered before this returns, so that no fence is left waiting.
     fn drop(&mut self) {
         if let Some(Thread { jobs, handle }) = self.thread.take() {
-            jobs.send(Message::Stop).expect("the encode thread runs until it is told to stop");
-            handle.join().expect("the encode thread never panics: panics abort");
+            // Neither is there to hear of a thread that panicked. It answered every frame it had
+            // as it went, and said itself what was wrong.
+            let _gone = jobs.send(Message::Stop);
+            let _panicked = handle.join();
         }
     }
 }
@@ -649,7 +684,12 @@ fn run(
     context: &egl::Context,
     gl: &Gl,
 ) {
-    display.make_current(context).expect("the encode thread's own context is made current");
+    // Returning lets the queue go, and every frame in it fails, as those to come do.
+    if let Err(e) = display.make_current(context) {
+        eprintln!("[virglrs] video encode: the encode thread has no GL ({e}); nothing is encoded");
+        return;
+    }
+    let _current = Current(display);
     let mut streams: crate::Map<StreamKey, Running> = crate::Map::default();
     let clear = |shared: &Shared| {
         let idle = std::mem::take(&mut *shared.idle());
@@ -690,7 +730,17 @@ fn run(
     }
     drop(streams);
     clear(shared);
-    display.release_current().expect("the encode thread lets go of its own context");
+}
+
+/// The encode thread's context being current, until this is dropped, by a panic too.
+struct Current<'a>(&'a ThreadDisplay);
+
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.release_current() {
+            eprintln!("[virglrs] video encode: the encode thread's context was not let go ({e})");
+        }
+    }
 }
 
 /// One stream on the encode thread.
