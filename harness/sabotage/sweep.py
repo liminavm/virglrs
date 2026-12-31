@@ -3478,8 +3478,8 @@ SABOTAGES = [
     (
         'a fence covering a parked query retires before the render thread has answered it',
         'src/vrend/waiter.rs',
-        '        if job.owed.queries {\n',
-        '        if false {\n',
+        '        if job.owed.queries || !job.owed.encodes.is_empty() {\n',
+        '        if !job.owed.encodes.is_empty() {\n',
         'parked_query',
     ),
     (
@@ -6431,6 +6431,178 @@ SABOTAGES = [
         'if targets.iter().flatten().any(|t| !(self.object)(*t)) {',
         'if false {',
         'a_capture_that_lost_a_target_is_exported_as_none',
+    ),
+    (
+        "an encoded frame's fence retires without waiting for the encoder",
+        'src/vrend/waiter.rs',
+        """        for encode in &job.owed.encodes {
+            encode.wait();
+        }""",
+        '',
+        'a_frames_bytes_and_feedback',
+    ),
+    (
+        "an encoded frame's fence retires before the render thread has written it",
+        'src/vrend/waiter.rs',
+        '        if job.owed.queries || !job.owed.encodes.is_empty() {',
+        '        if job.owed.queries {',
+        'a_frames_bytes_and_feedback',
+    ),
+    (
+        'a VMM that never polls has its fence retired with the encode unanswered',
+        'src/vrend/vrend.rs',
+        '        if encodes.is_empty() || self.waiter.as_ref().is_some_and(|w| w.pump().subscribed()) {',
+        '        if encodes.is_empty() || self.waiter.is_some() {',
+        'a_vmm_that_never_polls',
+    ),
+    (
+        'a failed encode is told to the guest as a success of size zero',
+        'src/vrend/video/encoder.rs',
+        '    out[0] = if coded.is_some() { SUCCESS } else { FAILURE };',
+        '    out[0] = if coded.is_some() { SUCCESS } else { SUCCESS | (FAILURE & 0) };',
+        'video::encoder',
+    ),
+    (
+        'a stream starts with whatever frame the guest asks for',
+        'src/vrend/video/encoder.rs',
+        '        picture.key |= self.owes_key;',
+        """        let _ = self.owes_key;
+        picture.key |= false;""",
+        'the_first_frame_after_a_restore',
+    ),
+    (
+        'the frame after a lost one still predicts from it',
+        'src/vrend/video/encoder.rs',
+        '        self.owes_key = outcome.is_err();',
+        '        self.owes_key = false;',
+        'video::encoder',
+    ),
+    (
+        'an access unit larger than its buffer is cut to fit',
+        'src/vrend/video/encoder.rs',
+        """        return Err(format!("{} bytes, for a buffer of {}", coded.len(), picture.room));""",
+        '        return Ok(coded[..picture.room].to_vec());',
+        'video::encoder',
+    ),
+    (
+        'a P frame is passed off as the IDR that was asked for',
+        'src/vrend/video/encoder.rs',
+        '    if picture.key && !idr {',
+        '    if picture.key && !idr && kinds.is_empty() {',
+        'video::encoder',
+    ),
+    (
+        'a surface a lost encoder may still read is used for the next frame',
+        'src/vrend/video/encoder.rs',
+        '                (Err(why), Reads::Perhaps)',
+        '                (Err(why), Reads::Done)',
+        'video::encoder',
+    ),
+    (
+        'a stream that changes shape holds its old encoder while it asks for a new one',
+        'src/vrend/video/encoder.rs',
+        """            self.encoder = None;
+            self.stream = *stream;""",
+        """            self.encoder = encoders.open(stream).ok();
+            self.stream = *stream;""",
+        'video::encoder',
+    ),
+    (
+        'an encode answers into whatever resource has the handle now',
+        'src/vrend/context.rs',
+        '    if !to.names(res) || bytes.len() > res.args.width as usize {',
+        '    if bytes.len() > res.args.width as usize {',
+        'took_the_handle',
+    ),
+    (
+        "an encoded frame reaches the guest and not the host's copy of its buffer",
+        'src/vrend/context.rs',
+        '            host.gl.buffer_sub_data(GL_COPY_WRITE_BUFFER, 0, bytes);',
+        '',
+        'a_frames_bytes_and_feedback',
+    ),
+    (
+        "success is told of an encoded frame the guest's pages did not take",
+        'src/vrend/context.rs',
+        '                .filter(|coded| write_later(host, &encode.coded, coded))',
+        '                .filter(|coded| write_later(host, &encode.coded, coded) || true)',
+        'past_the_attached_pages',
+    ),
+    (
+        'a frame and its feedback may share one buffer',
+        'src/vrend/context.rs',
+        '        if coded.handle() == feedback.handle() {',
+        '        if coded.handle() == feedback.handle() && room == 0 {',
+        'a_malformed_encode',
+    ),
+    (
+        "a buffer too small for an encode's feedback is taken for one",
+        'src/vrend/context.rs',
+        '    if u64::from(res.args.width) < least {',
+        '    if u64::from(res.args.width) < least.min(1) {',
+        'a_malformed_encode',
+    ),
+    (
+        'an encode answers into a texture',
+        'src/vrend/context.rs',
+        '    if matches!(res.storage, Storage::Texture(_)) || !paged {',
+        '    if !paged {',
+        'a_malformed_encode',
+    ),
+    (
+        'a snapshot is taken with encodes unanswered',
+        'src/vrend/vrend.rs',
+        """            encodes.iter().for_each(|encode| encode.wait());
+            self.answer_parked(guest);
+        }""",
+        '        }',
+        'settling_for_a_snapshot',
+    ),
+    (
+        'a codec rebuilt where there is no encoder is lost',
+        'src/vrend/context.rs',
+        '        let encodes = host.encoder.is_some() || self.replay.is_some();',
+        '        let encodes = host.encoder.is_some();',
+        'a_codec_restored',
+    ),
+    (
+        'an encoder is advertised where none was offered',
+        'src/vrend/vrend.rs',
+        """        if encoder.is_some() {
+            caps""",
+        """        if budget.callbacks().encoders.is_some() {
+            caps""",
+        'an_encoder_is_advertised',
+    ),
+    (
+        'an encoder is not advertised at all',
+        'src/vrend/vrend.rs',
+        '            caps.capability_bits_v2 |= caps::VIDEO_ENCODE_H264;',
+        '',
+        'an_encoder_is_advertised',
+    ),
+    (
+        'a crop is taken in single samples',
+        'src/vrend/video/encoder.rs',
+        '                extent.checked_sub(off.checked_mul(2)?)',
+        '                extent.checked_sub(off.checked_mul(1)?)',
+        'video::encoder',
+    ),
+    (
+        'a B frame is encoded as a P frame',
+        'src/vrend/video/encoder.rs',
+        """            0 => false,
+""",
+        """            0 | 1 => false,
+""",
+        'a_descriptor_that_asks_for_what',
+    ),
+    (
+        'an encoder is handed limited-range samples under the full-range name',
+        'src/vrend/resource.rs',
+        '    cut_planes(winsys, budget, extent, PlanarFormat::BiPlanar420Video)',
+        '    cut_planes(winsys, budget, extent, PlanarFormat::BiPlanar420)',
+        'a_picture_changed_after',
     ),
 ]
 

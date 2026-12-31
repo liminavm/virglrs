@@ -749,6 +749,7 @@ impl Untyped {
             guest_pixels,
             typed_by: None,
             described_by: None,
+            addressed: None,
             mapped: None,
         })
     }
@@ -1156,9 +1157,11 @@ impl Planes {
         self.conversion.lock().expect("the classic side never panics under this lock").needs_fill()
     }
 
-    /// The conversion pass's textures over the two plane images, made on the first call.
+    /// Textures over the two plane images, made on the first call: what the conversion pass
+    /// samples, and what a frame is copied from or to for an encoder.
     ///
-    /// The caller has the blitter's context current; these are made there and used only there.
+    /// Made on the active texture unit of whatever context is current, which is left with nothing
+    /// bound.
     pub fn textures(&self, gl: &Gl) -> [TextureName; 2] {
         let mut slot = self.textures.lock().expect("the classic side never panics under this lock");
         *slot.get_or_insert_with(|| {
@@ -1185,7 +1188,7 @@ impl Planes {
 
     /// The GL objects this made, given up so the caller can delete them. Called once, by the
     /// texture these hang off, as it is destroyed.
-    fn into_textures(self) -> Option<[TextureName; 2]> {
+    pub(super) fn into_textures(self) -> Option<[TextureName; 2]> {
         self.textures.into_inner().expect("the classic side never panics under this lock")
     }
 
@@ -1380,6 +1383,10 @@ pub struct Resource {
     /// a context's journal to the claim's watermark before replaying the claim, so anything at
     /// seq zero is already there when the claim arrives.
     pub described_by: Option<Vec<u32>>,
+    /// This resource, to an answer that will be written into it later: a video encode finishes long
+    /// after it was asked for, when the guest may have freed the buffer and given its handle to
+    /// another. Made by the first that asks; see [`Resource::address`].
+    addressed: Option<Arc<Identity>>,
     /// Where the driver put this buffer's persistent mapping, once something asked for one.
     ///
     /// Only the address: how far it runs is `args.width`, the size the store was created at, and
@@ -1457,8 +1464,15 @@ impl Resource {
         batch: u64,
         src: &PixelSource<'_>,
     ) {
-        let Resource { args, storage, guest_pixels, typed_by: _, described_by: _, mapped: _ } =
-            self;
+        let Resource {
+            args,
+            storage,
+            guest_pixels,
+            typed_by: _,
+            described_by: _,
+            addressed: _,
+            mapped: _,
+        } = self;
         let Some(gp) = guest_pixels else {
             return;
         };
@@ -1471,7 +1485,36 @@ impl Resource {
     }
 }
 
+/// One resource and no other, whatever handles are reused.
+struct Identity;
+
+/// A resource somebody means to write to later, by more than its handle.
+#[derive(Clone)]
+pub struct Address {
+    handle: ResourceHandle,
+    identity: Arc<Identity>,
+}
+
+impl Address {
+    pub fn handle(&self) -> ResourceHandle {
+        self.handle
+    }
+
+    /// Whether `resource`, which stands under the handle now, is the one that was meant. Holding
+    /// the identity is what makes the comparison sound: its address is taken for as long as anyone
+    /// may ask.
+    pub fn names(&self, resource: &Resource) -> bool {
+        resource.addressed.as_ref().is_some_and(|it| Arc::ptr_eq(it, &self.identity))
+    }
+}
+
 impl Resource {
+    /// Name this resource, which stands under `handle`, for a write that comes later.
+    pub fn address(&mut self, handle: ResourceHandle) -> Address {
+        let identity = self.addressed.get_or_insert_with(|| Arc::new(Identity));
+        Address { handle, identity: Arc::clone(identity) }
+    }
+
     pub fn y_0_top(&self) -> bool {
         self.args.flags.has(ResourceFlags::Y_0_TOP)
     }
@@ -1647,6 +1690,7 @@ impl Resource {
             guest_pixels: None,
             typed_by: None,
             described_by: None,
+            addressed: None,
             mapped: None,
         })
     }
@@ -1802,6 +1846,7 @@ impl Resource {
             guest_pixels: None,
             typed_by: None,
             described_by: None,
+            addressed: None,
             mapped: None,
         }
     }
@@ -2267,53 +2312,73 @@ fn mint_planes(winsys: &Winsys, features: &Features, budget: &Classic, a: &Args)
     {
         return None;
     }
-    // Named once: the surface is cut to this layout and the planes are read back by it, and a
-    // second statement of it is the pair that drifts.
-    let planar = PlanarFormat::BiPlanar420;
-    let surface =
-        match Surface::planar(a.width, a.height, planar, budget.callbacks().publisher.as_ref()) {
-            Ok(surface) => {
-                // Charged with the surface it pays for, and with what the surface actually cost:
-                // there is no requested byte count on this path -- `Args` is an extent and a format --
-                // so the figure comes from the allocation, after it, and never from a second estimate
-                // that could disagree with it. The charge rides inside the `Arc`, so the two plane
-                // images below share one and the bytes are billed once.
-                let charge = budget.charge("planar IOSurface", surface.alloc_size());
-                Arc::new(Charged::new(surface, charge))
-            }
-            Err(e) => {
-                eprintln!(
-                    "[virglrs] vrend: no planar IOSurface for a {}x{} {} target ({e:?})",
-                    a.width,
-                    a.height,
-                    a.format.name()
-                );
-                return None;
-            }
-        };
-    // Both planes of the one surface, each holding its own share of it: the surface outlives
-    // whichever image is dropped last.
-    let plane = |which| match winsys.image_from_surface_plane(Arc::clone(&surface) as _, which) {
-        Ok(image) => Some(image),
-        Err(e) => {
-            eprintln!(
-                "[virglrs] vrend: the driver refused plane {which:?} of a {}x{} {} target ({e})",
-                a.width,
-                a.height,
-                a.format.name()
-            );
-            None
-        }
-    };
-    let (luma, chroma) = (plane(egl::Plane::Luma)?, plane(egl::Plane::ChromaPair)?);
+    let planes = cut_planes(winsys, budget, (a.width, a.height), PlanarFormat::BiPlanar420)?;
     eprintln!(
         "[virglrs] vrend: composite target: {}x{} {} on a two-plane IOSurface (id {}); plane \
          views sample the surface directly",
         a.width,
         a.height,
         a.format.name(),
-        surface.it().id().0
+        planes.surface().id().0
     );
+    Some(planes)
+}
+
+/// A two-plane surface to copy a frame into for a video encoder to read, and its planes to copy
+/// into. `None` where a composite target is not backable either, and for the same reasons.
+#[cfg(not(target_os = "macos"))]
+pub fn staging_planes(_winsys: &Winsys, _budget: &Classic, _extent: (u32, u32)) -> Option<Planes> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn staging_planes(winsys: &Winsys, budget: &Classic, extent: (u32, u32)) -> Option<Planes> {
+    cut_planes(winsys, budget, extent, PlanarFormat::BiPlanar420Video)
+}
+
+/// A new NV12 surface of `extent`, and an image over each of its planes.
+#[cfg(target_os = "macos")]
+fn cut_planes(
+    winsys: &Winsys,
+    budget: &Classic,
+    (width, height): (u32, u32),
+    planar: PlanarFormat,
+) -> Option<Planes> {
+    let surface = match Surface::planar(
+        width,
+        height,
+        planar,
+        budget.callbacks().publisher.as_ref(),
+    ) {
+        Ok(surface) => {
+            // Charged with the surface it pays for, and with what the surface actually cost:
+            // there is no requested byte count on this path -- `Args` is an extent and a format --
+            // so the figure comes from the allocation, after it, and never from a second estimate
+            // that could disagree with it. The charge rides inside the `Arc`, so the two plane
+            // images below share one and the bytes are billed once.
+            let charge = budget.charge("planar IOSurface", surface.alloc_size());
+            Arc::new(Charged::new(surface, charge))
+        }
+        Err(e) => {
+            eprintln!(
+                "[virglrs] vrend: no planar IOSurface for a {width}x{height} NV12 picture ({e:?})"
+            );
+            return None;
+        }
+    };
+    // Both planes of the one surface, each holding its own share of it: the surface outlives
+    // whichever image is dropped last.
+    let plane = |which| match winsys.image_from_surface_plane(Arc::clone(&surface) as _, which) {
+        Ok(image) => Some(image),
+        Err(e) => {
+            eprintln!(
+                "[virglrs] vrend: the driver refused plane {which:?} of a {width}x{height} NV12 \
+                 picture ({e})"
+            );
+            None
+        }
+    };
+    let (luma, chroma) = (plane(egl::Plane::Luma)?, plane(egl::Plane::ChromaPair)?);
     Some(Planes { luma, chroma, planar, conversion: Mutex::default(), textures: Mutex::default() })
 }
 

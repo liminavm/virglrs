@@ -292,6 +292,10 @@ pub enum PlanarFormat {
     /// plane, then a half-resolution plane of interleaved two-byte chroma. What VideoToolbox
     /// decodes 8-bit 4:2:0 into, and what NV12 names on the wire.
     BiPlanar420,
+    /// `'420v'` -- `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`. The same planes, named so that
+    /// whoever reads the surface takes its samples for limited range: an encoder writes the range
+    /// into its stream, and has nothing but the name to go by.
+    BiPlanar420Video,
 }
 
 impl PlanarFormat {
@@ -299,13 +303,14 @@ impl PlanarFormat {
     fn fourcc(self) -> u32 {
         match self {
             PlanarFormat::BiPlanar420 => u32::from_be_bytes(*b"420f"),
+            PlanarFormat::BiPlanar420Video => u32::from_be_bytes(*b"420v"),
         }
     }
 
     /// The DRM fourcc a guest and an embedder name it by.
     pub fn drm_fourcc(self) -> DrmFourcc {
         match self {
-            PlanarFormat::BiPlanar420 => DrmFourcc::new(*b"NV12"),
+            PlanarFormat::BiPlanar420 | PlanarFormat::BiPlanar420Video => DrmFourcc::new(*b"NV12"),
         }
     }
 
@@ -317,8 +322,8 @@ impl PlanarFormat {
     /// sideways.
     fn plane_mtl_format(self, plane: usize) -> u64 {
         match (self, plane) {
-            (PlanarFormat::BiPlanar420, 0) => 10, // MTLPixelFormatR8Unorm
-            (PlanarFormat::BiPlanar420, _) => 30, // MTLPixelFormatRG8Unorm
+            (PlanarFormat::BiPlanar420 | PlanarFormat::BiPlanar420Video, 0) => 10, // MTLPixelFormatR8Unorm
+            (PlanarFormat::BiPlanar420 | PlanarFormat::BiPlanar420Video, _) => 30, // MTLPixelFormatRG8Unorm
         }
     }
 
@@ -329,8 +334,8 @@ impl PlanarFormat {
     /// else is a sheared plane waiting to happen.
     pub fn bytes_per_element(self, plane: usize) -> u32 {
         match (self, plane) {
-            (PlanarFormat::BiPlanar420, 0) => 1,
-            (PlanarFormat::BiPlanar420, _) => 2,
+            (PlanarFormat::BiPlanar420 | PlanarFormat::BiPlanar420Video, 0) => 1,
+            (PlanarFormat::BiPlanar420 | PlanarFormat::BiPlanar420Video, _) => 2,
         }
     }
 
@@ -344,7 +349,9 @@ impl PlanarFormat {
     /// that is too large is silently wasted memory.
     pub fn planes(self, width: u32, height: u32) -> Option<[PlaneShape; 2]> {
         let extents = match self {
-            PlanarFormat::BiPlanar420 => [(width, height), (width.div_ceil(2), height.div_ceil(2))],
+            PlanarFormat::BiPlanar420 | PlanarFormat::BiPlanar420Video => {
+                [(width, height), (width.div_ceil(2), height.div_ceil(2))]
+            }
         };
         let mut offset = 0u32;
         let mut planes =
@@ -981,7 +988,9 @@ impl Surface {
     pub fn planar_format(&self) -> Option<PlanarFormat> {
         // SAFETY: a read-only query of the live surface this type owns.
         let code = unsafe { IOSurfaceGetPixelFormat(self.as_ref()) };
-        (code == PlanarFormat::BiPlanar420.fourcc()).then_some(PlanarFormat::BiPlanar420)
+        [PlanarFormat::BiPlanar420, PlanarFormat::BiPlanar420Video]
+            .into_iter()
+            .find(|f| f.fourcc() == code)
     }
 
     /// How many planes the surface has. Zero for a surface that is not planar.

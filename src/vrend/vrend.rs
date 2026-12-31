@@ -28,6 +28,7 @@ use super::resource::{self, Args, Limits, Refusal, Resource};
 use super::shader;
 use super::tally;
 use super::transfer::{self, Info};
+use super::video::encoder;
 use super::waiter::{self, Answer, Owed};
 use crate::config::{Config, HostGl};
 use crate::decode;
@@ -105,6 +106,8 @@ pub struct Vrend {
     /// Probing is what registers the supplemental decoders, so this is also the record that
     /// registration happened: nothing can ask this host about a codec without holding one.
     video: Option<decode::Support>,
+    /// The guest's video encodes, or `None` where the embedder offers no encoder.
+    encoder: Option<encoder::Service>,
     ctx0: egl::Context,
     /// The version guest contexts are made with: the newest the driver gave ctx0.
     version: Version,
@@ -410,6 +413,10 @@ impl Vrend {
             );
         }
         let mut caps = caps::CapsV2::probe(&gl, &features, &limits, &formats, video.as_ref());
+        let encoder = encoder::Service::new(budget.callbacks().encoders.as_ref(), &features);
+        if encoder.is_some() {
+            caps.capability_bits_v2 |= caps::VIDEO_ENCODE_H264;
+        }
         // The C's gbm-layout feature: shared buffers allocated linear, and the guest told every
         // shared buffer's layout. On by default (`Config::linear_shared`, where the C has it off)
         // and only with venus, as the C ties it to `VIRGL_RENDERER_VENUS`: the layout matters to a
@@ -500,6 +507,7 @@ impl Vrend {
             shader_cfg,
             caps,
             video,
+            encoder,
             ctx0,
             version,
             current: Current::ctx0(),
@@ -569,6 +577,7 @@ impl Vrend {
             shader_cfg,
             caps: _,
             video,
+            encoder,
             ctx0,
             version,
             current,
@@ -618,6 +627,7 @@ impl Vrend {
             blitter,
             video: video.as_ref(),
             unsettled,
+            encoder: encoder.as_mut(),
         };
         (host, contexts)
     }
@@ -1175,6 +1185,7 @@ impl Vrend {
         // the way this renderer did before there was one. Taking a sync and dropping it unwaited
         // would retire the fence early, which is the whole hazard this path exists to prevent.
         let pictures = self.decodes_in_flight(Some(ctx));
+        let encodes = self.encodes_before_fence(Some(ctx), guest);
         if self.waiter.is_none() {
             pictures.iter().for_each(|p| p.wait());
             self.finish_contexts(&[ctx]);
@@ -1193,7 +1204,8 @@ impl Vrend {
         }
         let ticket = self.in_flight_ticket(Some(ctx), &answer);
         let w = self.waiter.as_ref().expect("checked just above");
-        w.retire_context(Owed { pictures, fence: answer, ticket, queries }, ctx, ring, id);
+        let owed = Owed { pictures, encodes, fence: answer, ticket, queries };
+        w.retire_context(owed, ctx, ring, id);
     }
 
     /// Answer a present fence for work a classic context queued: make it true that the GL work has
@@ -1207,6 +1219,7 @@ impl Vrend {
         // Same reasoning as `fence_context`: with no waiter there is no queue to retire behind, so
         // the work is finished inline rather than the fence being retired unwaited.
         let pictures = self.decodes_in_flight(Some(ctx));
+        let encodes = self.encodes_before_fence(Some(ctx), guest);
         if self.waiter.is_none() {
             pictures.iter().for_each(|p| p.wait());
             self.finish_contexts(&[ctx]);
@@ -1221,7 +1234,7 @@ impl Vrend {
         }
         let ticket = self.in_flight_ticket(Some(ctx), &answer);
         let w = self.waiter.as_ref().expect("checked just above");
-        w.retire_present(Owed { pictures, fence: answer, ticket, queries }, id);
+        w.retire_present(Owed { pictures, encodes, fence: answer, ticket, queries }, id);
     }
 
     /// Answer a fence on the legacy global ring, which names its context from outside.
@@ -1235,6 +1248,7 @@ impl Vrend {
         // context's work it waits for.
         self.traces.stream.fence(None, id.0 as u64);
         let pictures = self.decodes_in_flight(on);
+        let encodes = self.encodes_before_fence(on, guest);
         if self.waiter.is_none() {
             pictures.iter().for_each(|p| p.wait());
             self.finish_all();
@@ -1249,7 +1263,7 @@ impl Vrend {
         }
         let ticket = self.in_flight_ticket(on, &answer);
         let w = self.waiter.as_ref().expect("checked just above");
-        w.retire_global(Owed { pictures, fence: answer, ticket, queries }, id);
+        w.retire_global(Owed { pictures, encodes, fence: answer, ticket, queries }, id);
     }
 
     /// Whether a fence about to be taken for `on` covers a query whose result is not written yet,
@@ -1284,18 +1298,45 @@ impl Vrend {
         false
     }
 
-    /// Answer every parked query whose result is ready: `vrend_renderer_check_queries`.
+    /// The encodes a fence about to be taken for `on` covers, for the waiter to wait for and the
+    /// render thread to answer before it retires. A fence that names no context covers everyone's,
+    /// as it does everyone's decodes.
+    ///
+    /// Empty where nobody has promised to serve the pump: there they are waited for here and
+    /// answered now, for the reason [`Self::queries_before_fence`] gives.
+    fn encodes_before_fence(
+        &mut self,
+        on: Option<ContextId>,
+        guest: &dyn Guest,
+    ) -> Vec<Arc<encoder::Landing>> {
+        let encodes: Vec<_> = match on.and_then(|ctx| self.contexts.get(&ctx)) {
+            Some(ctx) => ctx.encodes_in_flight().collect(),
+            None => self.contexts.values().flat_map(Context::encodes_in_flight).collect(),
+        };
+        if encodes.is_empty() || self.waiter.as_ref().is_some_and(|w| w.pump().subscribed()) {
+            return encodes;
+        }
+        encodes.iter().for_each(|encode| encode.wait());
+        self.answer_parked(guest);
+        Vec::new()
+    }
+
+    /// Answer every parked query whose result is ready -- `vrend_renderer_check_queries` -- and
+    /// every encode that has landed.
     fn answer_parked(&mut self, guest: &dyn Guest) {
         let waiting: Vec<ContextId> = self
             .contexts
             .iter()
-            .filter(|(_, ctx)| ctx.has_unanswered_queries())
+            .filter(|(_, ctx)| {
+                ctx.has_unanswered_queries() || ctx.encodes_in_flight().next().is_some()
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in waiting {
             let (mut host, contexts) = self.split(id, guest);
             if let Some(ctx) = contexts.get_mut(&id) {
                 ctx.answer_parked(&mut host);
+                ctx.deliver_encodes(&mut host);
             }
         }
     }
@@ -1316,8 +1357,13 @@ impl Vrend {
     }
 
     /// [`crate::renderer::Renderer::settle_video`]: every decode thread idle, every picture
-    /// delivered.
-    pub fn settle_video(&mut self) {
+    /// delivered, every encode answered.
+    pub fn settle_video(&mut self, guest: &dyn Guest) {
+        let encodes: Vec<_> = self.contexts.values().flat_map(Context::encodes_in_flight).collect();
+        if !encodes.is_empty() {
+            encodes.iter().for_each(|encode| encode.wait());
+            self.answer_parked(guest);
+        }
         // The threads first, context by context: each codec's newest decode landing means its
         // thread has nothing left, and only then is every picture there to deliver.
         for ctx in self.contexts.values() {
@@ -9886,6 +9932,7 @@ mod tests {
         let landing = Landing::new();
         v.waiter.as_ref().expect("checked above").retire_global(
             Owed {
+                encodes: Vec::new(),
                 pictures: vec![Arc::clone(&landing)],
                 fence: Answer::Ordered,
                 ticket: None,

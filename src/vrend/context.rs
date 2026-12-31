@@ -39,6 +39,7 @@ use super::proto::{self, *};
 use super::resource::{self, Limits, Resource, SamplerKey, Storage, Texture, Unviewable, ViewKey};
 use super::tally::TransferDoor;
 use super::transfer::{self, Info};
+use super::video::encoder;
 use super::{debug, encode, shader, tgsi, video};
 use crate::decode;
 use crate::guest_mem::{HostSpan, Iov, PixelSource};
@@ -46,7 +47,7 @@ use crate::ids::BlobId;
 use crate::ids::{ContextId, ResourceHandle};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -161,6 +162,9 @@ pub struct Host<'a> {
     pub budget: &'a crate::budget::Classic,
     /// Whether any decode target has a picture in flight; see [`video::pending::Unsettled`].
     pub unsettled: &'a video::pending::Unsettled,
+    /// The encode thread and what it was given to work with, or `None` where no guest is offered
+    /// an encoder.
+    pub encoder: Option<&'a mut encoder::Service>,
 }
 
 /// Every byte a blob's source offers, from its offset zero: what a recording of its pixels holds,
@@ -1617,6 +1621,18 @@ pub struct Context {
     /// Fences of this context the waiter holds, for bounding how far it may run ahead of the GPU.
     /// See [`super::in_flight`].
     in_flight: super::in_flight::Gate,
+    /// The frames this context has asked to have encoded and whose answers are not in the guest's
+    /// memory yet, oldest first. They go with the context: nobody is left to read them.
+    encodes: VecDeque<Encode>,
+}
+
+/// One encoded frame's answer, and where it goes.
+struct Encode {
+    landing: Arc<encoder::Landing>,
+    /// Where the access unit is written, and then its feedback. The guest reads the feedback to
+    /// learn how much of the other to read, so they are written in that order.
+    coded: resource::Address,
+    feedback: resource::Address,
 }
 
 impl Context {
@@ -1635,6 +1651,7 @@ impl Context {
             seq: Seq::default(),
             described: crate::Map::default(),
             in_flight,
+            encodes: VecDeque::new(),
         };
         ctx.create_sub(host, SubContextId(0))?;
         Ok(ctx)
@@ -1684,6 +1701,29 @@ impl Context {
     /// [`video::Video::in_flight`].
     pub fn decodes_in_flight(&self) -> impl Iterator<Item = Arc<video::pending::Landing>> + '_ {
         self.video.in_flight()
+    }
+
+    /// The encodes this context waits for, and whose answers the render thread owes the guest
+    /// before a fence that covers them retires.
+    pub fn encodes_in_flight(&self) -> impl Iterator<Item = Arc<encoder::Landing>> + '_ {
+        self.encodes.iter().map(|encode| Arc::clone(&encode.landing))
+    }
+
+    /// Write into the guest's memory every encoded frame that has landed, in the order they were
+    /// asked for, and stop at the first that has not.
+    ///
+    /// Any context of the share group may be current: nothing it has bound is disturbed.
+    pub fn deliver_encodes(&mut self, host: &mut Host<'_>) {
+        while self.encodes.front().is_some_and(|encode| encode.landing.is_landed()) {
+            let encode = self.encodes.pop_front().expect("just looked at");
+            let coded = encode.landing.take();
+            // Success is said only of bytes the guest has. A buffer that went while the frame was
+            // being encoded takes the frame with it.
+            let written = coded
+                .filter(|coded| write_later(host, &encode.coded, coded))
+                .map(|coded| u32::try_from(coded.len()).expect("no larger than its buffer"));
+            write_later(host, &encode.feedback, &encoder::feedback(written));
+        }
     }
 
     /// Every sub-context's GL context, for the renderer to wait on. Each has its own command
@@ -2593,9 +2633,15 @@ impl Context {
             // The C decodes none of its payload and does nothing with it, and reports success.
             // A guest sending one is asking for an entrypoint no capset advertises.
             Command::DecodeMacroblock(_) => Ok(()),
-            Command::EncodeBitstream { .. } => {
+            // Never offered, so nothing this context made can serve it.
+            Command::EncodeBitstream { codec, .. }
+                if host.encoder.is_none() && !self.video.encodes(codec) =>
+            {
                 host.todo.note(kind.name());
                 Err(Fault::Unimplemented { cmd: kind, what: "video encode" })
+            }
+            Command::EncodeBitstream { codec, source, destination, descriptor, feedback } => {
+                self.encode_bitstream(host, codec, source, destination, descriptor, feedback)
             }
             Command::ClearSurface {
                 render_condition_enable,
@@ -5552,7 +5598,65 @@ impl Context {
         wire: &[u32],
     ) -> Result<(), Fault> {
         let at = Retained::new(self.seq.advance(), wire);
-        video_result(Cmd::CreateVideoCodec, self.video.create_codec(at, &codec, host.video))
+        // A journal holds an encoding codec only where one was offered. The host it is rebuilt on
+        // may offer none, and the guest still has its codec: every frame of it fails, which a
+        // program is ready for, where a codec that is not there would cost it its context.
+        let encodes = host.encoder.is_some() || self.replay.is_some();
+        let made = self.video.create_codec(at, &codec, host.video, encodes);
+        video_result(Cmd::CreateVideoCodec, made)
+    }
+
+    /// ENCODE_BITSTREAM: take the picture as it stands and queue it for the encoder.
+    ///
+    /// The whole of a frame: the codec's BEGIN_FRAME and END_FRAME add nothing to it, so a
+    /// snapshot that falls between the three loses nothing.
+    ///
+    /// What is wrong with the command itself -- a handle that names nothing, buffers that cannot
+    /// hold an answer -- is the context's fault. What is wrong with the *frame* is answered in its
+    /// feedback, and the program that sent it goes on.
+    fn encode_bitstream(
+        &mut self,
+        host: &mut Host<'_>,
+        codec: VideoCodecHandle,
+        source: VideoBufferHandle,
+        destination: ResourceHandle,
+        descriptor: ResourceHandle,
+        feedback: ResourceHandle,
+    ) -> Result<(), Fault> {
+        let cmd = Cmd::EncodeBitstream;
+        // What has landed is holding coded bytes, and a guest that never asks for a fence would
+        // pile them up.
+        self.deliver_encodes(host);
+        let descriptor = self.read_guest_bytes(
+            host,
+            cmd,
+            descriptor,
+            u32::try_from(encoder::DESCRIPTOR_BYTES).expect("the descriptor fits a u32"),
+            false,
+        )?;
+        let coded = answerable(host, cmd, destination, 1)?;
+        let room = host.resource(cmd, destination)?.args.width;
+        let feedback = answerable(host, cmd, feedback, encoder::FEEDBACK_BYTES)?;
+        if coded.handle() == feedback.handle() {
+            return Err(Fault::OutOfRange { cmd, what: "one buffer for a frame and its feedback" });
+        }
+        host.gl.active_texture(host.scratch_unit());
+        let (codec, source) =
+            self.video.to_encode(codec, source).map_err(|why| Fault::Video { cmd, why })?;
+        let landing = match take_frame(host, codec, source, &descriptor, room as usize) {
+            Ok(landing) => {
+                codec.accept();
+                landing
+            }
+            Err(why) => {
+                if codec.refuse() {
+                    eprintln!("[virglrs] video encode: a frame was not encoded: {why}");
+                }
+                encoder::Landing::failed()
+            }
+        };
+        self.encodes.push_back(Encode { landing, coded, feedback });
+        Ok(())
     }
 
     /// CREATE_VIDEO_BUFFER: resolve every plane resource into a share of its texture.
@@ -5720,6 +5824,91 @@ impl Context {
         }
         Ok(bytes)
     }
+}
+
+/// Check one frame against what it asks for and queue it. The error is why it failed, for the log.
+fn take_frame(
+    host: &mut Host<'_>,
+    codec: &mut encoder::Codec,
+    source: &video::Buffer,
+    descriptor: &[u8],
+    room: usize,
+) -> Result<Arc<encoder::Landing>, String> {
+    let service = host.encoder.as_deref_mut().ok_or("this host has no encoder")?;
+    let request = encoder::Request::read(descriptor, codec, service.offer())
+        .map_err(|why| why.to_string())?;
+    let planes = source.source(host.gl).ok_or("the picture is not NV12")?;
+    let around = encoder::Around {
+        gl: host.gl,
+        winsys: host.winsys,
+        version: host.version,
+        share: host.share,
+        budget: host.budget,
+    };
+    service.encode(around, codec, request, planes, room)
+}
+
+/// A buffer an answer of at least `least` bytes will be written into later.
+///
+/// Asked while the command runs, when the guest can still be told that it cannot be: a buffer, not
+/// a texture, with room and with pages of its own.
+fn answerable(
+    host: &mut Host<'_>,
+    cmd: Cmd,
+    handle: ResourceHandle,
+    least: usize,
+) -> Result<resource::Address, Fault> {
+    let least = least as u64;
+    let paged = host.guest.pages(host.ctx, handle).is_some_and(|pages| pages.len() >= least);
+    let res = host.resource_mut(cmd, handle)?;
+    if matches!(res.storage, Storage::Texture(_)) || !paged {
+        return Err(Fault::IllegalResource { cmd, handle });
+    }
+    if u64::from(res.args.width) < least {
+        return Err(Fault::OutOfRange { cmd, what: "the buffer an encode answers into" });
+    }
+    Ok(res.address(handle))
+}
+
+/// Write `bytes` to the start of the buffer `to` was made for: into the guest's pages, which is
+/// what the guest reads, and into the host's own copy where there is one, so that the two agree.
+/// Whether the guest has them.
+///
+/// Nothing is written to a buffer that has gone, or to the one that has its handle now.
+fn write_later(host: &mut Host<'_>, to: &resource::Address, bytes: &[u8]) -> bool {
+    let (ctx, handle) = (host.ctx, to.handle());
+    let guest = host.guest;
+    if !guest.attached(ctx, handle) {
+        return false;
+    }
+    let Some(res) = host.resources.get_mut(&handle).and_then(resource::Slot::resource_mut) else {
+        return false;
+    };
+    // The guest's own size for the buffer bounds the write as well as its pages do, since what it
+    // attached may run past what it said.
+    if !to.names(res) || bytes.len() > res.args.width as usize {
+        return false;
+    }
+    if !guest.pages(ctx, handle).is_some_and(|pages| pages.copy_in(0, bytes)) {
+        return false;
+    }
+    match &mut res.storage {
+        Storage::Host(shadow) => {
+            if let Some(copy) = shadow.bytes_mut().get_mut(..bytes.len()) {
+                copy.copy_from_slice(bytes);
+            }
+            shadow.mirrored();
+        }
+        Storage::Buffer { name, .. } => {
+            // A binding point no draw reads from.
+            host.gl.bind_buffer(GL_COPY_WRITE_BUFFER, Some(*name));
+            host.gl.buffer_sub_data(GL_COPY_WRITE_BUFFER, 0, bytes);
+            host.gl.bind_buffer(GL_COPY_WRITE_BUFFER, None);
+        }
+        Storage::Guest => {}
+        Storage::Texture(_) => unreachable!("`answerable` addresses no texture"),
+    }
+    true
 }
 
 /// Turn a video refusal into a fault, or into the silence a lost frame gets.
@@ -5913,6 +6102,7 @@ mod tests {
             seq: Seq::default(),
             described: crate::Map::default(),
             in_flight: super::super::in_flight::Gate::new(super::super::in_flight::Bell::default()),
+            encodes: VecDeque::new(),
         }
     }
 

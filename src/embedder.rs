@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::fence::FenceSink;
 use crate::vrend::egl::GlContexts;
 use crate::vrend::video::DecodeObserver;
+use crate::vrend::video::encoder::Encoders;
 
 /// Everything a renderer asks of the program it runs in.
 pub struct Embedder {
@@ -50,6 +51,9 @@ pub struct Callbacks {
     pub copier: Option<Arc<dyn crate::venus::present_copy::Copier>>,
     /// Who is told that the host decoder ran.
     pub decode_observer: Option<Arc<dyn DecodeObserver>>,
+    /// Where a guest's video encodes go. Without one, or with one that offers nothing, no guest is
+    /// told of an encoder and none is served.
+    pub encoders: Option<Arc<dyn Encoders>>,
 }
 
 /// Which callbacks are there, which is all there is to say about a trait object.
@@ -58,6 +62,8 @@ impl std::fmt::Debug for Callbacks {
         let mut s = f.debug_struct("Callbacks");
         #[cfg(target_os = "macos")]
         s.field("publisher", &self.publisher.is_some()).field("copier", &self.copier.is_some());
-        s.field("decode_observer", &self.decode_observer.is_some()).finish()
+        s.field("decode_observer", &self.decode_observer.is_some())
+            .field("encoders", &self.encoders.is_some())
+            .finish()
     }
 }

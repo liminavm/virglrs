@@ -2,7 +2,7 @@
 // Copyright © 2026 Gustavo Noronha Silva
 
 //! Hardware video decode: the codecs and decode targets a context owns, and the frames they
-//! decode.
+//! decode. Encoding codecs are owned here too, and are [`encoder`]'s to run.
 //!
 //! Safe throughout. The host decoder's calls live in [`crate::decode`] and in the [`Backend`]
 //! for it -- VideoToolbox's session on macOS, VA-API on Linux; what is here is the protocol's own
@@ -18,6 +18,7 @@
 
 pub mod av1;
 pub mod bitstream;
+pub mod encoder;
 pub mod h264;
 pub mod h264_slice;
 pub mod h265;
@@ -42,7 +43,7 @@ use std::sync::{Arc, Weak};
 use super::egl::{Importer, Winsys};
 use super::features::{Feature, Features};
 use super::formats::GlFormat;
-use super::gl::gles::GL_TEXTURE_2D;
+use super::gl::gles::{GL_TEXTURE_2D, GL_UNSIGNED_BYTE};
 use super::gl::{Gl, pixel_bytes};
 use super::journal::Retained;
 use super::proto::{Format, VideoBuffer, VideoBufferHandle, VideoCodec, VideoCodecHandle};
@@ -320,6 +321,45 @@ impl Buffer {
         match &self.destination {
             Destination::Composite(texture) => Some(texture),
             Destination::PerPlane(_) => None,
+        }
+    }
+
+    /// This picture as an encoder's source, its last decode delivered: both planes of an NV12
+    /// picture, as textures to copy from. `None` for a picture in any other shape.
+    ///
+    /// `gl` has its active texture unit to spare.
+    pub fn source(&self, gl: &Gl) -> Option<[encoder::Source; 2]> {
+        if !matches!(self.format, Layout::Served(TargetFormat::Nv12)) {
+            return None;
+        }
+        self.textures().for_each(|texture| {
+            texture.settle(gl, pending::Wait::Block);
+        });
+        match &self.destination {
+            Destination::PerPlane(planes) => {
+                let [luma, chroma] = planes.as_slice() else { return None };
+                // A copy between textures takes any two formats of one size, so what the bytes
+                // mean has to be checked here.
+                let is = |plane: &Plane, block| {
+                    plane.block_bytes == block && plane.gl.gltype == GL_UNSIGNED_BYTE
+                };
+                (is(luma, 1) && is(chroma, 2)).then(|| {
+                    [luma, chroma].map(|plane| encoder::Source {
+                        name: plane.texture.name,
+                        width: plane.width,
+                        height: plane.height,
+                    })
+                })
+            }
+            Destination::Composite(texture) => {
+                let planes = texture.planes.as_ref().expect("a composite target has planes");
+                let names = planes.textures(gl);
+                let plane = |i: usize| {
+                    let shape = planes.geometry(i as u32).expect("both planes are there");
+                    encoder::Source { name: names[i], width: shape.width, height: shape.height }
+                };
+                Some([plane(0), plane(1)])
+            }
         }
     }
 
@@ -1966,10 +2006,29 @@ const NO_SUCH_CODEC: Refusal = Refusal::NoSuchObject("no such video codec");
 /// A context's decode targets, by the guest's handle.
 type Buffers = BTreeMap<VideoBufferHandle, Arc<Buffer>>;
 
+/// What a codec was created to do. One handle space and so one table, whichever it is.
+enum Role {
+    Decodes(Box<Codec>),
+    Encodes {
+        /// As [`Codec`]'s.
+        retained: Retained,
+        codec: encoder::Codec,
+    },
+}
+
+impl Role {
+    fn retained(&self) -> &Retained {
+        match self {
+            Role::Decodes(codec) => &codec.retained,
+            Role::Encodes { retained, .. } => retained,
+        }
+    }
+}
+
 /// The codecs and decode targets one context owns.
 #[derive(Default)]
 pub struct Video {
-    codecs: BTreeMap<VideoCodecHandle, Codec>,
+    codecs: BTreeMap<VideoCodecHandle, Role>,
     /// Shared because a codec mid-frame holds the target it is decoding into, and a frozen
     /// target outlives the guest's own reference to it.
     buffers: Buffers,
@@ -1984,11 +2043,14 @@ pub struct Video {
 
 impl Video {
     /// CREATE_VIDEO_CODEC. Re-creating a live handle is a no-op, as it is in the C.
+    ///
+    /// `encodes` is whether an encoding codec may be made: whether the guest was offered one.
     pub fn create_codec(
         &mut self,
         at: Retained,
         codec: &VideoCodec,
         support: Option<&decode::Support>,
+        encodes: bool,
     ) -> Result<(), Refusal> {
         let (handle, width, height) = (codec.handle, codec.width, codec.height);
         let MapEntry::Vacant(slot) = self.codecs.entry(handle) else {
@@ -2001,8 +2063,16 @@ impl Video {
         };
         match Entrypoint::from_wire(codec.entrypoint) {
             Some(Entrypoint::Bitstream) => {}
-            // Encode is not implemented and `fill_caps` advertises no entrypoint for it, so a
-            // guest asking is asking for something it was never offered.
+            Some(Entrypoint::Encode) if encodes => {
+                if width == 0 || height == 0 {
+                    return Err(Refusal::Malformed("a video codec with no extent"));
+                }
+                let codec = encoder::Codec::new(profile, (width, height))
+                    .ok_or(Refusal::Unsupported("H.264 is the only codec encoded"))?;
+                slot.insert(Role::Encodes { retained: at, codec });
+                return Ok(());
+            }
+            // A guest that was offered no encoder is asking for something it was never told of.
             _ => return Err(Refusal::Unsupported("video decode is the only entrypoint served")),
         }
         if width == 0 || height == 0 {
@@ -2036,7 +2106,7 @@ impl Video {
                 _ => unreachable!("{profile:?} is advertised and names no codec"),
             },
         };
-        slot.insert(Codec {
+        slot.insert(Role::Decodes(Box::new(Codec {
             retained: at,
             kind,
             width,
@@ -2046,7 +2116,7 @@ impl Video {
             nothing_to_decode: 0,
             frame: Frame::Idle,
             decoder: Decoder::default(),
-        });
+        })));
         Ok(())
     }
 
@@ -2120,7 +2190,7 @@ impl Video {
     pub fn retained(&self) -> impl Iterator<Item = &Retained> {
         self.codecs
             .values()
-            .map(|codec| &codec.retained)
+            .map(Role::retained)
             .chain(self.buffers.values().map(|buffer| &buffer.retained))
     }
 
@@ -2170,7 +2240,11 @@ impl Video {
         let buffer = Arc::clone(
             self.buffers.get(&target).ok_or(Refusal::NoSuchObject("no such decode target"))?,
         );
-        let codec = self.codec_mut(codec)?;
+        let codec = match self.codecs.get_mut(&codec).ok_or(NO_SUCH_CODEC)? {
+            Role::Decodes(codec) => codec,
+            // An encoded frame is the whole of its ENCODE_BITSTREAM, so there is nothing to open.
+            Role::Encodes { .. } => return Ok(()),
+        };
         codec.frame = Frame::Open {
             handle: target,
             target: buffer,
@@ -2195,7 +2269,9 @@ impl Video {
     ) -> Result<(), Refusal> {
         let handle = codec;
         let Video { codecs, buffers, .. } = self;
-        let codec = codecs.get_mut(&handle).ok_or(NO_SUCH_CODEC)?;
+        let Role::Decodes(codec) = codecs.get_mut(&handle).ok_or(NO_SUCH_CODEC)? else {
+            return Err(Refusal::Unsupported("a decode on a codec created to encode"));
+        };
         let (width, height) = (codec.width, codec.height);
         // AV1 is the odd one and takes the whole call: its descriptor settles the *previous*
         // frame's reference slot, so a frame the serializer is holding goes out here rather than
@@ -2276,7 +2352,10 @@ impl Video {
     /// The decodes this context has in flight, one per codec: a codec's decodes land in order,
     /// so its newest having landed means all of them have. A fence created now waits for these.
     pub fn in_flight(&self) -> impl Iterator<Item = Arc<pending::Landing>> + '_ {
-        self.codecs.values().filter_map(|codec| codec.decoder.in_flight())
+        self.codecs.values().filter_map(|codec| match codec {
+            Role::Decodes(codec) => codec.decoder.in_flight(),
+            Role::Encodes { .. } => None,
+        })
     }
 
     /// Deliver every picture that has already landed in one of this video's targets.
@@ -2292,8 +2371,23 @@ impl Video {
         }
     }
 
-    fn codec_mut(&mut self, handle: VideoCodecHandle) -> Result<&mut Codec, Refusal> {
-        self.codecs.get_mut(&handle).ok_or(NO_SUCH_CODEC)
+    /// The codec under `handle` when it is there to encode, and the buffer under `source`.
+    pub fn to_encode(
+        &mut self,
+        handle: VideoCodecHandle,
+        source: VideoBufferHandle,
+    ) -> Result<(&mut encoder::Codec, &Buffer), Refusal> {
+        let Role::Encodes { codec, .. } = self.codecs.get_mut(&handle).ok_or(NO_SUCH_CODEC)? else {
+            return Err(Refusal::Unsupported("an encode on a codec created to decode"));
+        };
+        let source =
+            self.buffers.get(&source).ok_or(Refusal::NoSuchObject("no such video buffer"))?;
+        Ok((codec, source))
+    }
+
+    /// Whether `handle` is a codec created to encode.
+    pub fn encodes(&self, handle: VideoCodecHandle) -> bool {
+        matches!(self.codecs.get(&handle), Some(Role::Encodes { .. }))
     }
 }
 
@@ -2314,7 +2408,10 @@ impl Video {
     ) -> Result<(), Refusal> {
         self.deliver_landed(gl);
         let Video { codecs, buffers, .. } = self;
-        let codec = codecs.get_mut(&handle).ok_or(NO_SUCH_CODEC)?;
+        let codec = match codecs.get_mut(&handle).ok_or(NO_SUCH_CODEC)? {
+            Role::Decodes(codec) => codec,
+            Role::Encodes { .. } => return Ok(()),
+        };
         let Frame::Open { handle: began_on, target: buffer, bitstream, shape } =
             std::mem::replace(&mut codec.frame, Frame::Idle)
         else {
@@ -3261,6 +3358,7 @@ mod tests {
                 Retained::new(crate::vrend::journal::Seq::default(), &wire),
                 &codec,
                 Some(&support),
+                false,
             )
             .expect("an advertised profile at a sane extent");
 

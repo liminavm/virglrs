@@ -727,10 +727,21 @@ buildable throughout as the A-side reference.
   (`hevc_input`). Mesa's VA frontend reorders HEVC scaling lists into diagonal scan as it
   copies them, so they are put back before they go to the driver.
 
-  **Decode only.** `virgl_video_encode_bitstream` is a stub returning -1 and `fill_caps`
-  advertises no encode entrypoint, so the guest cannot reach it. `EncodeBitstream` is refused
-  and counted, like any other command this build does not serve, and the encode callbacks are
-  not ported. Porting a dead seam would be porting the C's layering rather than its semantics.
+  **Encode is the embedder's.** An embedder that supplies `Callbacks::encoders` has H.264 encoding
+  offered to its guests; without it nothing is advertised and `ENCODE_BITSTREAM` is refused and
+  counted, like any other command this build does not serve. No encoder is in this crate, and none
+  belongs here: what the hardware may be asked to do is the embedder's policy. `vrend::video::encoder`
+  is what is ours. It checks the command and the descriptor, copies the picture on the GPU before the
+  command returns, and asks the encoder on a thread of its own, one for the renderer. The fence that
+  covers the command waits for the answer, and the render thread writes the coded bytes and then the
+  feedback into the guest's pages before it retires, as it does a query's.
+
+  A frame that cannot be served fails by its feedback, with a size of zero. A command that could not
+  have come from a working driver poisons its context. A codec's first frame, and its first after a
+  lost frame or a restore, is an IDR whatever the guest asked for. `VIDEO_ENCODE_H264`
+  (`src/vrend/caps.rs`) is a bit no guest reads yet, so it can still move: Mesa has to agree to a
+  name for it. The standard list of video capabilities stays decode-only, because a guest that saw an
+  entry there would use it without knowing the rest.
 
   **What scores it.** Both legs call the same VideoToolbox on the same host, so a golden is
   exact -- not because these codecs are normatively bit-exact, though they are, but because
@@ -963,6 +974,9 @@ tell a choice from a fault in the port:
 - Creating a video buffer under a live handle replaces it. The C keeps the old one:
   `src/vrend/video/mod.rs`.
 - Any VA-API driver is taken, not Mesa's alone: `src/vaapi.rs`.
+- Encoding is by the embedder's encoder, held to one codec, one slice of the descriptor and one frame
+  at a time, and its answer is written before the fence retires. The C encodes inline through VA-API:
+  `src/vrend/video/encoder.rs`.
 - The C ABI refuses callbacks older than version 3: `src/ffi.rs`.
 - A transport wait inside an executed venus stream is refused, and why is said above, with
   the other rules of nested streams.

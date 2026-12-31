@@ -113,6 +113,13 @@ pub struct CapsV1 {
     pub max_texture_gather_components: u32,
 }
 
+/// This host encodes H.264, a bit of `capability_bits_v2` beside `virgl_hw.h`'s own.
+///
+/// A bit and not an entry of the video list with the encode entrypoint: a guest driver that is not
+/// ours believes that entry and asks for what no host of ours serves -- B frames, constant QP --
+/// where one that knows this bit also knows its limits.
+pub const VIDEO_ENCODE_H264: u32 = 1 << 29;
+
 /// `virgl_video_caps`: four words of bitfields.
 ///
 /// Carried as words because that is what crosses to the guest, and built only by

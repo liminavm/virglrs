@@ -42,7 +42,7 @@ use super::debug;
 use super::egl::{self, ThreadDisplay};
 use super::gl::{Fence, FenceWait, Gl};
 use super::in_flight::{Bell, Ticket};
-use super::video::pending::Landing;
+use super::video::{encoder, pending::Landing};
 use crate::fence;
 use crate::ids::{ClientFenceId, ContextId, FenceId, RingIdx};
 
@@ -106,6 +106,10 @@ pub struct Owed {
     /// as well as for the GL work. Waited out before the syncs, and empty for every fence on a
     /// context with no decode in flight. See [`super::video::pending`].
     pub pictures: Vec<Arc<Landing>>,
+    /// Encodes the fence covers. Waited for as the pictures are, and then answered as a query is:
+    /// the render thread writes what they came to into the guest's memory before the fence
+    /// retires. See [`super::video::encoder`].
+    pub encodes: Vec<Arc<encoder::Landing>>,
     /// How this fence is answered; see [`Answer`]. An `Ordered` job still travels the queue,
     /// because leaving it out would let it overtake a fence ahead of it that is still in flight.
     pub fence: Answer,
@@ -356,6 +360,10 @@ fn run(
         for picture in &job.owed.pictures {
             picture.wait();
         }
+        for encode in &job.owed.encodes {
+            encode.wait();
+        }
+
         if let Answer::Syncs(fences) = job.owed.fence {
             // Every one, and each spent as it is waited out: they are independent queues, so the
             // last to signal is what the fence is waiting for and the order they are waited in
@@ -373,7 +381,7 @@ fn run(
         // before the guest is told it may read. After the ticket, so that a batch
         // held at the fence depth by this fence is already free to go; one held by a fence queued
         // behind it is woken by the ask, and answers from there.
-        if job.owed.queries {
+        if job.owed.queries || !job.owed.encodes.is_empty() {
             pump.ask();
         }
         if debug.enabled(debug::Switch::Fence) {
@@ -392,7 +400,7 @@ fn run(
 /// A timeout is not an answer, so it is retried. A refusal is: the fence is retired anyway, on the
 /// same reasoning the whole path rests on -- a fence that never retires hangs the guest, and a
 /// guest that is told too early draws one stale frame.
-fn wait_out(gl: &Gl, fence: &Fence) {
+pub(super) fn wait_out(gl: &Gl, fence: &Fence) {
     loop {
         match gl.fence_wait(fence, SLICE_NS) {
             FenceWait::Signalled => return,
@@ -564,7 +572,7 @@ mod tests {
 
     /// What an `Ordered` fence with nothing else to wait for is owed: the `pictures`, if any.
     fn ordered(pictures: Vec<Arc<Landing>>) -> Owed {
-        Owed { pictures, fence: Answer::Ordered, ticket: None, queries: false }
+        Owed { pictures, encodes: Vec::new(), fence: Answer::Ordered, ticket: None, queries: false }
     }
 
     /// A sink that says which fences were retired, in order.
@@ -660,6 +668,7 @@ mod tests {
         waiter.retire_context(
             Owed {
                 pictures: Vec::new(),
+                encodes: Vec::new(),
                 fence: Answer::Syncs(vec![sync]),
                 ticket: Some(gate.ticket()),
                 queries: false,
