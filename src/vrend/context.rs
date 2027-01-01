@@ -765,6 +765,8 @@ pub struct Surface {
     /// through the resource's own texture. The name is the resource's; this is the key to it, so
     /// destroying the surface takes nothing the framebuffer is still using with it.
     pub view: Option<ViewKey>,
+    /// The plane this surface renders into, of a resource that has planes.
+    pub plane: Option<u32>,
 }
 
 impl Surface {
@@ -1003,6 +1005,7 @@ pub struct BoundSurface {
     /// The layer to attach, or `None` for every layer (the C's -1).
     pub layer: Option<GLint>,
     pub view: Option<ViewKey>,
+    pub plane: Option<u32>,
     pub nr_samples: u32,
     pub tex_height: u32,
     pub y_0_top: bool,
@@ -1025,6 +1028,7 @@ impl PartialEq for BoundSurface {
             && self.level == other.level
             && self.layer == other.layer
             && self.view == other.view
+            && self.plane == other.plane
             && self.nr_samples == other.nr_samples
             && self.tex_height == other.tex_height
             && self.y_0_top == other.y_0_top
@@ -1888,6 +1892,10 @@ impl Context {
         let sub = self.sub();
         for surface in sub.cbufs.iter().flatten().chain(&sub.zsurf) {
             surface.textures.settle(gl, video::pending::Wait::Block);
+            if let (Some(_), Some(planes)) = (surface.plane, &surface.textures.planes) {
+                // What is drawn into a plane is a new picture, as a decoded one is.
+                planes.delivered();
+            }
         }
         let mut owed = Vec::new();
         for units in &sub.units {
@@ -3384,6 +3392,7 @@ impl Context {
     fn create_surface(&mut self, host: &mut Host<'_>, s: proto::Surface) -> Result<Surface, Fault> {
         let cmd = Cmd::CreateObject;
         let gl = host.gl;
+        let scratch = host.scratch_unit();
         let res = host.resource(cmd, s.resource)?;
         let (level, first_layer, last_layer) = match res.storage {
             Storage::Buffer { .. } => (0, s.first_element_or_level, s.last_element_or_layers),
@@ -3394,7 +3403,13 @@ impl Context {
             ),
         };
         let mut view = None;
-        if let Storage::Texture(t) = &res.storage
+        let plane = res.planes().and_then(|p| p.target(res.args.format, s.format));
+        if let (Some(planes), Some(_)) = (res.planes(), plane) {
+            // Minted now, as the views below are. Not a view: the planes are storage of their own
+            // beside the resource's texture, and a driver refuses a view of one format of the other.
+            gl.active_texture(scratch);
+            planes.textures(gl);
+        } else if let Storage::Texture(t) = &res.storage
             && let Some(src) = t.immutable
             && host.features.has(Feature::texture_view)
         {
@@ -3437,6 +3452,7 @@ impl Context {
             last_layer,
             nr_samples: s.samples,
             view,
+            plane,
         })
     }
 }
@@ -4300,8 +4316,12 @@ impl Context {
             level: s.level,
             layer: s.layer(),
             view: s.view,
+            plane: s.plane,
             nr_samples: s.nr_samples,
-            tex_height: res.args.height,
+            tex_height: s
+                .plane
+                .and_then(|plane| res.planes()?.geometry(plane))
+                .map_or(res.args.height, |plane| plane.height),
             y_0_top: res.y_0_top(),
             attachment: transfer::attachment_for(res, host.formats),
             textures,
@@ -4324,9 +4344,13 @@ impl Context {
         // that freed the resource between the bind and here cannot leave the framebuffer naming
         // a texture that is gone. The view was minted when the surface was created, so this only
         // reads it back.
-        let name = match s.view {
-            None => s.textures.name,
-            Some(key) => s
+        let name = match (s.plane, &s.textures.planes, s.view) {
+            (Some(plane), Some(planes), _) => {
+                host.gl.active_texture(host.scratch_unit());
+                planes.textures(host.gl)[plane as usize]
+            }
+            (_, _, None) => s.textures.name,
+            (_, _, Some(key)) => s
                 .textures
                 .view_texture(key)
                 .ok_or(Fault::IllegalResource { cmd, handle: s.resource })?,
@@ -6299,6 +6323,7 @@ mod tests {
             level: 0,
             layer: None,
             view,
+            plane: None,
             nr_samples: 0,
             tex_height: 16,
             y_0_top: false,

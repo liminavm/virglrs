@@ -1103,6 +1103,17 @@ impl Planes {
         plane_request(self.count(), resource_format, view_format, indexed)
     }
 
+    /// The plane a surface in `surface_format` renders into, or `None` for one that is not of a
+    /// plane. A surface says its plane by its format and by nothing else, so one whose element is
+    /// not the plane's has none.
+    pub fn target(&self, resource_format: Format, surface_format: Format) -> Option<u32> {
+        let PlaneRequest::Plane(plane) = self.request(resource_format, surface_format, None) else {
+            return None;
+        };
+        let bytes = surface_format.describe()?.block_bytes();
+        (bytes == self.geometry(plane)?.bytes_per_element).then_some(plane)
+    }
+
     /// The image for plane `index`, or `None` past the planes there are.
     pub fn image(&self, index: u32) -> Option<&Image> {
         match index {
@@ -1158,7 +1169,8 @@ impl Planes {
     }
 
     /// Textures over the two plane images, made on the first call: what the conversion pass
-    /// samples, and what a frame is copied from or to for an encoder.
+    /// samples, what a frame is copied from or to for an encoder, and what a surface of one plane
+    /// renders into.
     ///
     /// Made on the active texture unit of whatever context is current, which is left with nothing
     /// bound.

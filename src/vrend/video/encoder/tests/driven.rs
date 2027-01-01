@@ -241,8 +241,8 @@ mod guest {
     use crate::vrend::encode::encode;
     use crate::vrend::pipe::{TextureTarget, TransferDirection};
     use crate::vrend::proto::{
-        Box3, Command, Format, Transfer, VideoBuffer, VideoBufferHandle, VideoCodec,
-        VideoCodecHandle,
+        Box3, Command, Format, Object, ObjectHandle, Surface, Transfer, VideoBuffer,
+        VideoBufferHandle, VideoCodec, VideoCodecHandle,
     };
     use crate::vrend::resource::{Args as ClassicArgs, Bind, ResourceFlags};
 
@@ -703,6 +703,76 @@ mod guest {
         g.fence(1);
         g.waits_for(1);
         assert_eq!(g.feedback(), feedback(Some(64)));
+    }
+
+    /// The same picture when the guest's GPU drew it: a VA-API scaler or colour converter renders
+    /// into each plane through a surface in that plane's own format, as a screen recorder does for
+    /// every frame.
+    #[test]
+    fn a_two_plane_picture_drawn_plane_by_plane_is_encoded_and_read_back_as_drawn() {
+        let _display = crate::vrend::one_display_at_a_time();
+        const WHOLE: u32 = 6;
+        let mut g = Guest::new();
+        let texture = Bind(Bind::SAMPLER_VIEW.0 | Bind::RENDER_TARGET.0);
+        let nv12 = "Y8_U8V8_420_UNORM";
+        g.resource(WHOLE, TextureTarget::Texture2d, nv12, texture, (W, H));
+        assert!(g.run(&[Command::CreateVideoBuffer(VideoBuffer {
+            handle: VideoBufferHandle(2),
+            format: format(nv12).wire(),
+            width: W,
+            height: H,
+            planes: vec![handle(WHOLE), handle(WHOLE)],
+        })]));
+        let object = |n| ObjectHandle::new(n).expect("not zero");
+        let surface = |n, name| Command::CreateObject {
+            handle: object(n),
+            object: Object::Surface(Surface {
+                resource: handle(WHOLE),
+                format: format(name),
+                first_element_or_level: 0,
+                last_element_or_layers: 0,
+                samples: 0,
+            }),
+        };
+        let clear = |n, red: u8, green: u8| {
+            let unit = |byte: u8| (f32::from(byte) / 255.0).to_bits();
+            [
+                Command::SetFramebufferState { zsurf: None, cbufs: vec![Some(object(n))] },
+                Command::Clear {
+                    buffers: 1 << 2,
+                    color: [unit(red), unit(green), 0, 0],
+                    depth: 0.0,
+                    stencil: 0,
+                },
+            ]
+        };
+        assert!(g.run(&[surface(1, "R8_UNORM"), surface(2, "R8G8_UNORM")]), "a surface a plane");
+        assert!(g.run(&clear(1, 0x31, 0)));
+        assert!(g.run(&clear(2, 0x42, 0x53)));
+        assert!(g.run(&[frame(2, CODED, FEEDBACK)]));
+        assert_eq!(g.prompter.hears(), Said::Opened(W, H));
+        assert_eq!(g.prompter.hears(), Said::Frame { key: true, luma: 0x31, chroma: 0x42 });
+        g.prompter.will(Ok(idr(64, 0)));
+        g.fence(1);
+        g.waits_for(1);
+
+        let (luma, chroma) = ((W * H) as usize, (W * H / 2) as usize);
+        let down = TransferDirection::FromHost;
+        let Command::Transfer3d { transfer, direction, .. } =
+            Guest::transfer(WHOLE, (W / 2, H / 2), down)
+        else {
+            unreachable!()
+        };
+        assert!(g.run(&[
+            Guest::transfer(WHOLE, (W, H), down),
+            Command::Transfer3d { transfer, offset: W * H, direction },
+        ]));
+        let page = g.page(WHOLE);
+        assert!(page[..luma].iter().all(|b| *b == 0x31), "the luma plane");
+        assert!(
+            page[luma..luma + chroma].as_chunks::<2>().0.iter().all(|p| *p == [0x42, 0x53]),
+            "the chroma plane"
+        );
     }
 
     #[test]

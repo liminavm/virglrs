@@ -6599,6 +6599,20 @@ SABOTAGES = [
         'a_malformed_encode',
     ),
     (
+        "a surface of one plane renders into the picture's other texture",
+        'src/vrend/context.rs',
+        '            (Some(plane), Some(planes), _) => {',
+        '            (Some(plane), Some(planes), Some(_)) => {',
+        'a_two_plane_picture_drawn',
+    ),
+    (
+        'a surface of the chroma plane renders into the luma plane',
+        'src/vrend/context.rs',
+        '                planes.textures(host.gl)[plane as usize]',
+        '                planes.textures(host.gl)[plane as usize * 0]',
+        'a_two_plane_picture_drawn',
+    ),
+    (
         'an encode answers into a texture',
         'src/vrend/context.rs',
         '    if matches!(res.storage, Storage::Texture(_)) || !paged {',

@@ -1168,6 +1168,8 @@ pub fn read(
         let own_pages = own.is_some_and(|own| own.same_pages(&pages.source()));
         let p = plane_box(res, planes, own_pages, info, pages.len())?;
         let data = staging.take(p.layout.total() as usize);
+        // The surface is read from the CPU, and what was drawn into it has to be there.
+        gl.finish();
         let (row, rows) = (p.layout.row() as usize, p.layout.blocks_high as usize);
         if !planes.surface().copy_box(p.plane, p.at, row, rows, BoxCopy::Out(data)) {
             return Err(Error::Unsupported);
