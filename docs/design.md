@@ -741,9 +741,10 @@ buildable throughout as the A-side reference.
   lost frame or a restore, is an IDR whatever the guest asked for. A frame dropped unanswered, by a
   panic on the encode thread or in the queue it leaves behind, has failed: an embedder may unwind, and
   a fence waits for the answer. The thread is not started again. `VIDEO_ENCODE_H264`
-  (`src/vrend/caps.rs`) is a bit no guest reads yet, so it can still move: Mesa has to agree to a
-  name for it. The standard list of video capabilities stays decode-only, because a guest that saw an
-  entry there would use it without knowing the rest.
+  (`src/vrend/caps.rs`) stands for H.264 with limits a guest driver has to know by itself, the size
+  among them: limina's Mesa does, and upstream's has neither the bit nor a name for it. The standard
+  list of video capabilities stays decode-only, because a guest that saw an entry there would use it
+  without knowing the rest.
 
   **What scores it.** Both legs call the same VideoToolbox on the same host, so a golden is
   exact -- not because these codecs are normatively bit-exact, though they are, but because
